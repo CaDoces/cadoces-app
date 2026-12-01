@@ -26,9 +26,25 @@ def obter_valor_hora():
             df = pd.read_excel(ficheiro)
             if not df.empty and 'ValorHora' in df.columns:
                 return float(df.iloc[0]['ValorHora'] or 8.00)
-        except:
+        except Exception:
             pass
     return 8.00
+
+def parse_float_seguro(val, default=0.0):
+    if val is None or val == "":
+        return default
+    try:
+        return float(str(val).strip().replace(',', '.'))
+    except (ValueError, TypeError):
+        return default
+
+def parse_int_seguro(val, default=0):
+    if val is None or val == "":
+        return default
+    try:
+        return int(float(str(val).strip().replace(',', '.')))
+    except (ValueError, TypeError):
+        return default
 
 def get_db_connection():
     conn = sqlite3.connect(DB_PATH)
@@ -37,7 +53,8 @@ def get_db_connection():
 
 def inicializar_tabelas():
     conn = get_db_connection()
-    conn.execute('''
+    cursor = conn.cursor()
+    cursor.execute('''
         CREATE TABLE IF NOT EXISTS receitas (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             user_email TEXT,
@@ -51,12 +68,36 @@ def inicializar_tabelas():
             custo_total REAL
         )
     ''')
+    
+    colunas_necessarias = {
+        'user_email': 'TEXT',
+        'nome': 'TEXT',
+        'categoria': 'TEXT',
+        'descricao': 'TEXT',
+        'preparacao': 'TEXT',
+        'notas': 'TEXT',
+        'tempo': 'INTEGER DEFAULT 0',
+        'ingredientes_usados': 'TEXT',
+        'custo_total': 'REAL DEFAULT 0.0'
+    }
+    
+    cursor.execute("PRAGMA table_info(receitas)")
+    colunas_existentes = {row['name'] for row in cursor.fetchall()}
+    
+    for col, tipo in colunas_necessarias.items():
+        if col not in colunas_existentes:
+            try:
+                cursor.execute(f"ALTER TABLE receitas ADD COLUMN {col} {tipo}")
+            except sqlite3.OperationalError:
+                pass
+
     conn.commit()
     conn.close()
 
 inicializar_tabelas()
 
 def carregar_receitas(user_email):
+    inicializar_tabelas()
     conn = get_db_connection()
     receitas = conn.execute(
         'SELECT * FROM receitas WHERE user_email = ?', 
@@ -76,8 +117,8 @@ def carregar_ingredientes_detalhes(user_email):
         for row in cursor.fetchall():
             nome = row['nome']
             if nome:
-                quantidade = float(row['quantidade'] or 1)
-                valor = float(row['valor'] or 0)
+                quantidade = parse_float_seguro(row['quantidade'], 1.0)
+                valor = parse_float_seguro(row['valor'], 0.0)
                 custo_unitario = (valor / quantidade) if quantidade > 0 else 0.0
                 ingredientes_dict[nome] = {"custo_unitario": custo_unitario}
     except Exception as e:
@@ -184,13 +225,13 @@ HTML_TEMPLATE = """
 
             row.innerHTML = `
                 <div style="margin-bottom: 8px;">
-                    <select name="ingrediente[]" class="form-control" onchange="recalcularCustoTotal()" required>
+                    <select name="ingrediente[]" class="form-control" onchange="recalcularCustoTotal()">
                         ${optionsHtml}
                     </select>
                 </div>
                 <div style="display: flex; gap: 10px; align-items: center;">
-                    <input type="number" step="any" name="quantidade[]" class="form-control" placeholder="0" value="${qtdVal}" oninput="recalcularCustoTotal()" style="flex: 1;" required>
-                    <select name="unidade[]" class="form-control" style="flex: 1.2;" required>
+                    <input type="number" step="any" name="quantidade[]" class="form-control" placeholder="0" value="${qtdVal}" oninput="recalcularCustoTotal()" style="flex: 1;">
+                    <select name="unidade[]" class="form-control" style="flex: 1.2;">
                         ${unidadeOptionsHtml}
                     </select>
                     <button type="button" onclick="this.closest('.ingrediente-row').remove(); recalcularCustoTotal();" style="background: none; border: none; color: #C0392B; font-size: 18px; cursor: pointer;" title="Remover">🗑️</button>
@@ -273,7 +314,7 @@ HTML_TEMPLATE = """
             
             <div class="form-group">
                 <label>Tempo de Produção (minutos)</label>
-                <input type="number" name="tempo" class="form-control" placeholder="0" value="0" required>
+                <input type="number" name="tempo" class="form-control" placeholder="0" value="0">
             </div>
 
             <div class="form-group">
@@ -360,13 +401,13 @@ EDITAR_TEMPLATE = """
 
             row.innerHTML = `
                 <div style="margin-bottom: 8px;">
-                    <select name="ingrediente[]" class="form-control" required>
+                    <select name="ingrediente[]" class="form-control">
                         ${optionsHtml}
                     </select>
                 </div>
                 <div style="display: flex; gap: 10px; align-items: center;">
-                    <input type="number" step="any" name="quantidade[]" class="form-control" placeholder="0" value="${qtdVal}" style="flex: 1;" required>
-                    <select name="unidade[]" class="form-control" style="flex: 1.2;" required>
+                    <input type="number" step="any" name="quantidade[]" class="form-control" placeholder="0" value="${qtdVal}" style="flex: 1;">
+                    <select name="unidade[]" class="form-control" style="flex: 1.2;">
                         ${unidadeOptionsHtml}
                     </select>
                     <button type="button" onclick="this.closest('.ingrediente-row').remove()" style="background: none; border: none; color: #C0392B; font-size: 18px; cursor: pointer;" title="Remover">🗑️</button>
@@ -417,7 +458,7 @@ EDITAR_TEMPLATE = """
             
             <div class="form-group">
                 <label>Tempo de Produção (minutos)</label>
-                <input type="number" name="tempo" class="form-control" value="{{ receita.tempo or 0 }}" required>
+                <input type="number" name="tempo" class="form-control" value="{{ receita.tempo or 0 }}">
             </div>
 
             <div class="form-group">
@@ -464,9 +505,11 @@ def listar_receitas():
     linhas_tabela = ""
     if lista_receitas:
         for row in lista_receitas:
-            categoria_txt = row['categoria'] if 'categoria' in row.keys() and row['categoria'] else 'Geral'
-            custo_total = float(row['custo_total'] or 0)
-            minutos = int(row['tempo'] or 0)
+            row_keys = row.keys()
+            categoria_txt = row['categoria'] if 'categoria' in row_keys and row['categoria'] else 'Geral'
+            descricao_txt = row['descricao'] if 'descricao' in row_keys and row['descricao'] else '-'
+            custo_total = parse_float_seguro(row['custo_total'] if 'custo_total' in row_keys else 0, 0.0)
+            minutos = parse_int_seguro(row['tempo'] if 'tempo' in row_keys else 0, 0)
             
             if minutos >= 60:
                 h = int(minutos // 60)
@@ -479,7 +522,7 @@ def listar_receitas():
             <tr>
                 <td data-label="Nome da Receita"><strong>{row['nome'] or 'Sem Nome'}</strong></td>
                 <td data-label="Categoria"><span style="background: #F5EBE0; padding: 4px 10px; border-radius: 6px; font-size: 12px; font-weight: 600; color: #734D2E;">{categoria_txt}</span></td>
-                <td data-label="Descrição">{row['descricao'] or '-'}</td>
+                <td data-label="Descrição">{descricao_txt}</td>
                 <td data-label="Tempo de Produção">{tempo_str}</td>
                 <td data-label="Custo Total" class="cost-val">€{custo_total:.2f}</td>
                 <td data-label="Ações">
@@ -509,12 +552,14 @@ def adicionar_receita():
     if not user_email:
         return redirect('/')
 
-    nome = request.form.get("nome")
-    categoria = request.form.get("categoria")
-    descricao = request.form.get("descricao")
-    tempo = int(request.form.get("tempo", 0) or 0)
-    preparacao = request.form.get("preparacao")
-    notas = request.form.get("notas")
+    inicializar_tabelas()
+
+    nome = request.form.get("nome", "").strip()
+    categoria = request.form.get("categoria", "Geral").strip()
+    descricao = request.form.get("descricao", "").strip()
+    tempo = parse_int_seguro(request.form.get("tempo"), 0)
+    preparacao = request.form.get("preparacao", "").strip()
+    notas = request.form.get("notas", "").strip()
     
     ingredientes_selecionados = request.form.getlist("ingrediente[]")
     quantidades_inseridas = request.form.getlist("quantidade[]")
@@ -526,21 +571,42 @@ def adicionar_receita():
     lista_ing_final = []
     
     for ing, qtd, und in zip(ingredientes_selecionados, quantidades_inseridas, unidades_inseridas):
-        if ing:
-            qtd_num = float(qtd) if qtd else 0.0
+        if ing and ing.strip():
+            ing_limpo = ing.strip()
+            qtd_num = parse_float_seguro(qtd, 0.0)
             und_txt = und.strip() if und else ""
-            lista_ing_final.append(f"{qtd_num} {und_txt} {ing}".strip())
+            lista_ing_final.append(f"{qtd_num} {und_txt} {ing_limpo}".strip())
             
-            if ing in ingredientes_info:
-                custo_total_calculado += ingredientes_info[ing]["custo_unitario"] * qtd_num
+            if ing_limpo in ingredientes_info:
+                custo_total_calculado += ingredientes_info[ing_limpo]["custo_unitario"] * qtd_num
             
     ingredientes_str = " | ".join(lista_ing_final)
     
     conn = get_db_connection()
-    conn.execute('''
-        INSERT INTO receitas (user_email, nome, categoria, descricao, preparacao, notas, tempo, ingredientes_usados, custo_total)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ''', (user_email, nome, categoria, descricao, preparacao, notas, tempo, ingredientes_str, custo_total_calculado))
+    cursor = conn.cursor()
+    
+    # Verificar colunas existentes para compatibilidade com esquemas antigos
+    cursor.execute("PRAGMA table_info(receitas)")
+    colunas_tabela = {row['name'] for row in cursor.fetchall()}
+    
+    dados_inserir = {
+        'user_email': user_email,
+        'nome': nome,
+        'categoria': categoria,
+        'descricao': descricao,
+        'preparacao': preparacao,
+        'notas': notas,
+        'tempo': tempo,
+        'ingredientes_usados': ingredientes_str,
+        'custo_total': custo_total_calculado
+    }
+    if 'mao_de_obra_usada' in colunas_tabela:
+        dados_inserir['mao_de_obra_usada'] = ''
+        
+    cols = ", ".join(dados_inserir.keys())
+    placeholders = ", ".join(["?"] * len(dados_inserir))
+    
+    cursor.execute(f"INSERT INTO receitas ({cols}) VALUES ({placeholders})", list(dados_inserir.values()))
     conn.commit()
     conn.close()
     
@@ -552,6 +618,7 @@ def editar_receita(id):
     if not user_email:
         return redirect('/')
 
+    inicializar_tabelas()
     conn = get_db_connection()
     receita = conn.execute('SELECT * FROM receitas WHERE id = ? AND user_email = ?', (id, user_email)).fetchone()
     conn.close()
@@ -563,7 +630,7 @@ def editar_receita(id):
     custos_js = json.dumps(ingredientes_info)
 
     ingredientes_atuais = []
-    ingredientes_str = receita['ingredientes_usados'] or ""
+    ingredientes_str = receita['ingredientes_usados'] if 'ingredientes_usados' in receita.keys() and receita['ingredientes_usados'] else ""
     if ingredientes_str:
         partes = ingredientes_str.split(" | ")
         for p in partes:
@@ -574,10 +641,7 @@ def editar_receita(id):
                     partes_resto = resto.split(" ", 1)
                     qtd_str = partes_resto[0] if len(partes_resto) > 0 else "0"
                     und_str = partes_resto[1] if len(partes_resto) > 1 else ""
-                    try:
-                        qtd_num = float(qtd_str)
-                    except:
-                        qtd_num = 0.0
+                    qtd_num = parse_float_seguro(qtd_str, 0.0)
                     ingredientes_atuais.append({"nome": ing_nome, "quantidade": qtd_num, "unidade": und_str})
                     break
 
@@ -594,12 +658,14 @@ def atualizar_receita(id):
     if not user_email:
         return redirect('/')
 
-    nome = request.form.get("nome")
-    categoria = request.form.get("categoria")
-    descricao = request.form.get("descricao")
-    tempo = int(request.form.get("tempo", 0) or 0)
-    preparacao = request.form.get("preparacao")
-    notas = request.form.get("notas")
+    inicializar_tabelas()
+
+    nome = request.form.get("nome", "").strip()
+    categoria = request.form.get("categoria", "Geral").strip()
+    descricao = request.form.get("descricao", "").strip()
+    tempo = parse_int_seguro(request.form.get("tempo"), 0)
+    preparacao = request.form.get("preparacao", "").strip()
+    notas = request.form.get("notas", "").strip()
     
     ingredientes_selecionados = request.form.getlist("ingrediente[]")
     quantidades_inseridas = request.form.getlist("quantidade[]")
@@ -611,13 +677,14 @@ def atualizar_receita(id):
     lista_ing_final = []
     
     for ing, qtd, und in zip(ingredientes_selecionados, quantidades_inseridas, unidades_inseridas):
-        if ing:
-            qtd_num = float(qtd) if qtd else 0.0
+        if ing and ing.strip():
+            ing_limpo = ing.strip()
+            qtd_num = parse_float_seguro(qtd, 0.0)
             und_txt = und.strip() if und else ""
-            lista_ing_final.append(f"{qtd_num} {und_txt} {ing}".strip())
+            lista_ing_final.append(f"{qtd_num} {und_txt} {ing_limpo}".strip())
             
-            if ing in ingredientes_info:
-                custo_total_calculado += ingredientes_info[ing]["custo_unitario"] * qtd_num
+            if ing_limpo in ingredientes_info:
+                custo_total_calculado += ingredientes_info[ing_limpo]["custo_unitario"] * qtd_num
             
     ingredientes_str = " | ".join(lista_ing_final)
 
