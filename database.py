@@ -18,7 +18,7 @@ if DATABASE_URL and "sslmode=" not in DATABASE_URL:
     DATABASE_URL = f"{DATABASE_URL}{separator}sslmode=require"
 
 if DATABASE_URL:
-    engine = create_engine(DATABASE_URL)
+    engine = create_engine(DATABASE_URL, pool_pre_ping=True)
 else:
     os.makedirs('database_alunos', exist_ok=True)
     engine = create_engine('sqlite:///database_alunos/local_fallback.db')
@@ -27,7 +27,7 @@ EXCEL_FILES = [
     'clientes', 'compras', 'custos_fixos', 'despesas',
     'encomendas', 'financeira_dados', 'ingredientes',
     'lista_compras', 'lista_geral', 'mao_de_obra',
-    'maodeobra', 'materiais', 'orçamentos', 'receitas'
+    'maodeobra', 'materiais', 'orcamentos', 'receitas', 'portfolio'
 ]
 
 def get_safe_user_email():
@@ -35,31 +35,51 @@ def get_safe_user_email():
         user_email = session.get('user_email', 'visitante')
     else:
         user_email = 'visitante'
-    return "".join(c if c.isalnum() else "_" for c in user_email)
+    return "".join(c if c.isalnum() else "_" for c in str(user_email).lower())
 
 def get_table_name(filename):
-    base_name = filename.replace('.xlsx', '').replace('-', '_')
+    base_name = (
+        str(filename)
+        .replace('.xlsx', '')
+        .replace('-', '_')
+        .replace('ç', 'c')
+        .replace('ã', 'a')
+        .replace('õ', 'o')
+        .lower()
+    )
     user_suffix = get_safe_user_email()
     return f"{base_name}_{user_suffix}"
 
-def get_excel_path(filename):
-    table_name = get_table_name(filename)
+def ler_tabela(nome_base, colunas=None):
+    """Lê uma tabela do Supabase associada ao utilizador atual. Devolve DataFrame vazio com as colunas pedidas se ainda não existir."""
+    table_name = get_table_name(nome_base)
     try:
-        query = f"SELECT * FROM {table_name}"
-        df = pd.read_sql(query, con=engine)
+        df = pd.read_sql(text(f'SELECT * FROM "{table_name}"'), con=engine)
+        if colunas:
+            for c in colunas:
+                if c not in df.columns:
+                    df[c] = ""
+        return df
     except Exception:
-        df = pd.DataFrame()
-        try:
-            df.to_sql(table_name, con=engine, if_exists='replace', index=False)
-        except Exception as e:
-            print(f"Erro ao criar tabela {table_name}: {e}")
-    return df
+        return pd.DataFrame(columns=colunas if colunas else [])
+
+def guardar_tabela(nome_base, df):
+    """Guarda um DataFrame inteiro na respetiva tabela do Supabase do utilizador atual."""
+    table_name = get_table_name(nome_base)
+    try:
+        df_to_save = df.copy()
+        df_to_save.to_sql(table_name, con=engine, if_exists='replace', index=False)
+    except Exception as e:
+        print(f"Erro ao guardar tabela {table_name}: {e}")
+
+def get_excel_path(filename):
+    """Mantido por retrocompatibilidade: devolve o DataFrame da tabela no Supabase."""
+    return ler_tabela(filename)
 
 def inicializar_bd_aluno():
-    """Cria as tabelas globais e garante o utilizador administrador no arranque com hash seguro."""
+    """Cria as tabelas globais e garante o utilizador administrador sem sobrescrever a password se já existir."""
     try:
         with engine.begin() as conn:
-            # 1. Cria a tabela de utilizadores
             conn.execute(text("""
                 CREATE TABLE IF NOT EXISTS utilizadores (
                     id SERIAL PRIMARY KEY,
@@ -71,7 +91,6 @@ def inicializar_bd_aluno():
                 );
             """))
 
-            # 2. Cria a tabela de recuperação
             conn.execute(text("""
                 CREATE TABLE IF NOT EXISTS pedidos_recuperacao (
                     id SERIAL PRIMARY KEY,
@@ -81,16 +100,14 @@ def inicializar_bd_aluno():
                     estado VARCHAR(50) DEFAULT 'Pendente'
                 );
             """))
-            
-            # Gera o hash dinamicamente usando a biblioteca oficial do Werkzeug para '1234'
+
             senha_hash = generate_password_hash("1234")
-            
-            # Insere ou atualiza o administrador principal
+
+            # DO NOTHING no conflito para NÃO apagar a palavra-passe personalizada da Cátia a cada reinício!
             conn.execute(text("""
-                INSERT INTO utilizadores (nome, email, password, tipo, telemovel) 
+                INSERT INTO utilizadores (nome, email, password, tipo, telemovel)
                 VALUES (:nome, :email, :password, :tipo, :telemovel)
-                ON CONFLICT (email) 
-                DO UPDATE SET password = EXCLUDED.password;
+                ON CONFLICT (email) DO NOTHING;
             """), {
                 "nome": "Cátia Cardoso",
                 "email": "cadoces023@gmail.com",
@@ -99,6 +116,5 @@ def inicializar_bd_aluno():
                 "telemovel": "351910313162"
             })
             print("Base de dados inicializada e administrador configurado com sucesso!")
-                
     except Exception as e:
         print(f"Erro ao inicializar base de dados: {e}")

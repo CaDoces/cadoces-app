@@ -1,40 +1,43 @@
 from flask import Blueprint, render_template_string, request, redirect, url_for, session
-import sqlite3
+from sqlalchemy import text
+from database import engine
 
 despesas_bp = Blueprint('despesas_bp', __name__)
 
-DB_PATH = 'cadoces.db'
-
-def get_db_connection():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
 
 def inicializar_tabelas():
-    conn = get_db_connection()
-    conn.execute('''
-        CREATE TABLE IF NOT EXISTS custos_fixos (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_email TEXT,
-            nome TEXT,
-            valor REAL,
-            frequencia TEXT,
-            percentagem REAL
-        )
-    ''')
-    conn.commit()
-    conn.close()
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("""
+                CREATE TABLE IF NOT EXISTS custos_fixos (
+                    id SERIAL PRIMARY KEY,
+                    user_email VARCHAR(150) NOT NULL,
+                    nome VARCHAR(200) NOT NULL,
+                    valor DOUBLE PRECISION DEFAULT 0,
+                    frequencia VARCHAR(50) DEFAULT 'Mensal',
+                    percentagem DOUBLE PRECISION DEFAULT 100
+                );
+            """))
+    except Exception as e:
+        print(f"Erro ao criar tabela custos_fixos no Supabase: {e}")
+
 
 inicializar_tabelas()
 
+
 def carregar_custos(user_email):
-    conn = get_db_connection()
-    custos = conn.execute(
-        'SELECT * FROM custos_fixos WHERE user_email = ?', 
-        (user_email,)
-    ).fetchall()
-    conn.close()
-    return custos
+    inicializar_tabelas()
+    try:
+        with engine.connect() as conn:
+            rows = conn.execute(
+                text("SELECT * FROM custos_fixos WHERE LOWER(TRIM(user_email)) = LOWER(TRIM(:email)) ORDER BY id ASC"),
+                {"email": user_email}
+            ).mappings().all()
+            return [dict(r) for r in rows]
+    except Exception as e:
+        print(f"Erro ao carregar custos_fixos do Supabase: {e}")
+        return []
+
 
 @despesas_bp.route("/despesas")
 def listar_custos():
@@ -43,32 +46,32 @@ def listar_custos():
         return redirect(url_for('login'))
 
     lista_custos = carregar_custos(user_email)
-    
+
     total_mensal = 0.0
     gastos_producao = 0.0
     num_custos = len(lista_custos)
-    
+
     linhas_tabela = ""
-    
+
     if lista_custos:
         for row in lista_custos:
-            nome = row['nome'] or 'Sem Nome'
-            valor = float(row['valor'] or 0)
-            freq = row['frequencia'] or 'Mensal'
-            perc = float(row['percentagem'] or 100)
-            
+            nome = row.get('nome') or 'Sem Nome'
+            valor = float(row.get('valor') or 0)
+            freq = row.get('frequencia') or 'Mensal'
+            perc = float(row.get('percentagem') or 100)
+
             if freq == 'Anual':
                 valor_base_mensal = valor / 12
             elif freq == 'Trimestral':
                 valor_base_mensal = valor / 3
             else:
                 valor_base_mensal = valor
-                
+
             total_mensal += valor_base_mensal
-            
+
             custo_prod = valor_base_mensal * (perc / 100)
             gastos_producao += custo_prod
-            
+
             linhas_tabela += f"""
             <tr>
                 <td data-label="Nome"><strong>{nome}</strong></td>
@@ -125,7 +128,6 @@ def listar_custos():
             .modal-footer {{ display: flex; justify-content: flex-end; gap: 12px; }}
             .btn-secondary {{ background: #fff; border: 2px solid #f3e5d0; color: #444; padding: 10px 20px; border-radius: 8px; cursor: pointer; font-weight: bold; }}
 
-            /* Estilos Mobile-First / Responsivo para Telemóveis */
             @media screen and (max-width: 768px) {{
                 body {{ padding: 15px; }}
                 .header-bar {{ flex-direction: column; align-items: stretch; text-align: center; }}
@@ -242,7 +244,7 @@ def listar_custos():
             <div class="modal-content">
                 <span class="close-btn" onclick="fecharModal()">&times;</span>
                 <h2 style="margin-top:0; color:#111; font-size:22px;">Adicionar Custo Fixo</h2>
-                
+
                 <form action="/despesas/adicionar" method="POST">
                     <div class="form-group">
                         <label>Nome do Custo Fixo</label>
@@ -302,26 +304,36 @@ def listar_custos():
     </html>
     """)
 
+
 @despesas_bp.route("/despesas/adicionar", methods=["POST"])
 def adicionar_custo():
     user_email = session.get('user_email')
     if not user_email:
         return redirect(url_for('login'))
 
-    nome = request.form.get("nome")
+    inicializar_tabelas()
+    nome = (request.form.get("nome") or "").strip()
     valor = float(request.form.get("valor", 0) or 0)
-    frequencia = request.form.get("frequencia")
+    frequencia = request.form.get("frequencia") or "Mensal"
     percentagem = float(request.form.get("percentagem", 100) or 100)
-    
-    conn = get_db_connection()
-    conn.execute('''
-        INSERT INTO custos_fixos (user_email, nome, valor, frequencia, percentagem)
-        VALUES (?, ?, ?, ?, ?)
-    ''', (user_email, nome, valor, frequencia, percentagem))
-    conn.commit()
-    conn.close()
-    
+
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("""
+                INSERT INTO custos_fixos (user_email, nome, valor, frequencia, percentagem)
+                VALUES (:user_email, :nome, :valor, :frequencia, :percentagem)
+            """), {
+                "user_email": user_email,
+                "nome": nome,
+                "valor": valor,
+                "frequencia": frequencia,
+                "percentagem": percentagem
+            })
+    except Exception as e:
+        print(f"Erro ao inserir custo fixo no Supabase: {e}")
+
     return redirect(url_for('despesas_bp.listar_custos'))
+
 
 @despesas_bp.route("/despesas/apagar/<int:id_custo>")
 def apagar_custo(id_custo):
@@ -329,12 +341,14 @@ def apagar_custo(id_custo):
     if not user_email:
         return redirect(url_for('login'))
 
-    conn = get_db_connection()
-    conn.execute(
-        'DELETE FROM custos_fixos WHERE id = ? AND user_email = ?', 
-        (id_custo, user_email)
-    )
-    conn.commit()
-    conn.close()
-    
+    inicializar_tabelas()
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                text("DELETE FROM custos_fixos WHERE id = :id AND LOWER(TRIM(user_email)) = LOWER(TRIM(:email))"),
+                {"id": id_custo, "email": user_email}
+            )
+    except Exception as e:
+        print(f"Erro ao apagar custo fixo no Supabase: {e}")
+
     return redirect(url_for('despesas_bp.listar_custos'))

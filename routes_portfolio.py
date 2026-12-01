@@ -1,32 +1,128 @@
 from flask import Blueprint, render_template_string, request, redirect, url_for, session
 import pandas as pd
 import os
+import requests
 from werkzeug.utils import secure_filename
 
 portfolio_bp = Blueprint('portfolio_bp', __name__)
 
 EXCEL_PORTFOLIO = 'portfolio.xlsx'
+TABELA_PORTFOLIO_SB = 'portfolio'
 UPLOAD_FOLDER_BASE = 'static/uploads/portfolio'
 
 os.makedirs(UPLOAD_FOLDER_BASE, exist_ok=True)
 
+
+def _utilizador_atual():
+    return (session.get('user_email') or '').strip().lower()
+
+
+def _chave_utilizador():
+    email = _utilizador_atual()
+    if email == 'cadoces023@gmail.com':
+        return 'admin'
+    return email.replace('@', '_at_').replace('.', '_')
+
+
+def _sb_config():
+    url = (os.environ.get('SUPABASE_URL') or session.get('supabase_url') or '').strip().rstrip('/')
+    key = (
+        os.environ.get('SUPABASE_SERVICE_ROLE_KEY')
+        or os.environ.get('SUPABASE_SERVICE_KEY')
+        or os.environ.get('SUPABASE_KEY')
+        or os.environ.get('SUPABASE_ANON_KEY')
+        or session.get('supabase_key')
+        or ''
+    ).strip()
+    if not url or not key:
+        return None, None
+    return url, key
+
+
+def _sb_headers(key, prefer=None):
+    headers = {
+        'apikey': key,
+        'Authorization': f'Bearer {key}',
+        'Content-Type': 'application/json',
+    }
+    if prefer:
+        headers['Prefer'] = prefer
+    return headers
+
+
+def _sb_listar_portfolio(colunas_padrao):
+    url, key = _sb_config()
+    if not url:
+        return None
+    try:
+        resp = requests.get(
+            f"{url}/rest/v1/{TABELA_PORTFOLIO_SB}",
+            headers=_sb_headers(key),
+            params={'user_key': f'eq.{_chave_utilizador()}', 'select': '*'},
+            timeout=10,
+        )
+        if resp.status_code == 200:
+            dados = resp.json()
+            if not dados:
+                return pd.DataFrame(columns=colunas_padrao)
+            df = pd.DataFrame(dados)
+            if 'ID' not in df.columns and 'id' in df.columns:
+                df['ID'] = df['id']
+            for col in colunas_padrao:
+                if col not in df.columns:
+                    df[col] = ''
+            return df
+    except Exception as e:
+        print(f"[Supabase portfolio SELECT erro]: {e}")
+    return None
+
+
+def _sb_inserir_portfolio(registo):
+    url, key = _sb_config()
+    if not url:
+        return False
+    try:
+        payload = dict(registo)
+        payload['user_key'] = _chave_utilizador()
+        payload['user_email'] = _utilizador_atual()
+        resp = requests.post(
+            f"{url}/rest/v1/{TABELA_PORTFOLIO_SB}",
+            headers=_sb_headers(key, prefer='return=minimal'),
+            json=payload,
+            timeout=10,
+        )
+        if resp.status_code not in (200, 201, 204):
+            print(f"[Supabase portfolio INSERT erro] ({resp.status_code}): {resp.text}")
+            return False
+        return True
+    except Exception as e:
+        print(f"[Supabase portfolio INSERT exceção]: {e}")
+        return False
+
+
 def obter_utilizador_info():
-    email = session.get('user_email', 'admin')
+    email = _utilizador_atual()
     if email == 'cadoces023@gmail.com':
         return 'admin', EXCEL_PORTFOLIO, UPLOAD_FOLDER_BASE
-    else:
-        email_limpo = email.replace('@', '_at_').replace('.', '_')
-        nome_excel = f"portfolio_{email_limpo}.xlsx"
-        pasta_upload = os.path.join(UPLOAD_FOLDER_BASE, email_limpo)
-        os.makedirs(pasta_upload, exist_ok=True)
-        return email_limpo, nome_excel, pasta_upload
+    email_limpo = email.replace('@', '_at_').replace('.', '_')
+    nome_excel = f"portfolio_{email_limpo}.xlsx"
+    pasta_upload = os.path.join(UPLOAD_FOLDER_BASE, email_limpo)
+    os.makedirs(pasta_upload, exist_ok=True)
+    return email_limpo, nome_excel, pasta_upload
+
 
 def carregar_portfolio():
+    colunas = ['ID', 'Titulo', 'Cliente', 'Categoria', 'Data', 'Imagem']
+    df_sb = _sb_listar_portfolio(colunas)
+    if df_sb is not None:
+        return df_sb
+
     _, excel_path, _ = obter_utilizador_info()
     if not os.path.exists(excel_path):
-        df = pd.DataFrame(columns=['ID', 'Titulo', 'Cliente', 'Categoria', 'Data', 'Imagem'])
+        df = pd.DataFrame(columns=colunas)
         df.to_excel(excel_path, index=False)
     return pd.read_excel(excel_path)
+
 
 @portfolio_bp.route("/portfolio", methods=['GET', 'POST'])
 def gerir_portfolio():
@@ -36,63 +132,72 @@ def gerir_portfolio():
     email_limpo, excel_path, pasta_upload = obter_utilizador_info()
 
     if request.method == 'POST':
-        titulo = request.form.get('titulo')
-        cliente = request.form.get('cliente')
-        categoria = request.form.get('categoria')
-        data = request.form.get('data')
-        
+        titulo = (request.form.get('titulo') or '').strip()
+        cliente = (request.form.get('cliente') or '').strip()
+        categoria = (request.form.get('categoria') or 'Outro').strip()
+        data = (request.form.get('data') or '').strip()
+
         file = request.files.get('imagem')
         filename = ''
-        
+
         if file and file.filename != '':
             filename = secure_filename(file.filename)
             file.save(os.path.join(pasta_upload, filename))
-            
+
         df = carregar_portfolio()
-        novo_id = int(df['ID'].max() + 1) if not df.empty and pd.notna(df['ID'].max()) else 1
-        
-        novo_registo = pd.DataFrame([{
+        ids_num = pd.to_numeric(df['ID'], errors='coerce') if not df.empty and 'ID' in df.columns else pd.Series(dtype=float)
+        novo_id = int(ids_num.max() + 1) if not ids_num.dropna().empty else 1
+
+        registo_dict = {
             'ID': novo_id,
             'Titulo': titulo,
             'Cliente': cliente,
             'Categoria': categoria,
             'Data': data,
             'Imagem': filename
-        }])
-        
-        df = pd.concat([df, novo_registo], ignore_index=True)
-        df.to_excel(excel_path, index=False)
+        }
+
+        if not _sb_inserir_portfolio(registo_dict):
+            novo_registo = pd.DataFrame([registo_dict])
+            df = pd.concat([df, novo_registo], ignore_index=True)
+            df.to_excel(excel_path, index=False)
+
         return redirect(url_for('portfolio_bp.gerir_portfolio'))
 
     df = carregar_portfolio()
     categoria_selecionada = request.args.get('cat', 'Todos')
-    
+
     if categoria_selecionada != 'Todos' and not df.empty:
         df_filtrado = df[df['Categoria'].astype(str) == categoria_selecionada]
     else:
         df_filtrado = df
-    
+
     cards_html = ""
     if not df_filtrado.empty:
         for _, row in df_filtrado.iterrows():
-            img_name = row.get('Imagem', '')
-            if img_name:
+            img_name = str(row.get('Imagem', '') or '')
+            if img_name and img_name.lower() != 'nan':
                 if email_limpo == 'admin':
                     img_url = url_for('static', filename=f'uploads/portfolio/{img_name}')
                 else:
                     img_url = url_for('static', filename=f'uploads/portfolio/{email_limpo}/{img_name}')
             else:
                 img_url = 'https://via.placeholder.com/300?text=Sem+Foto'
-                
+
+            titulo_txt = str(row.get('Titulo', 'Sem Título') or 'Sem Título')
+            cliente_txt = str(row.get('Cliente', 'N/D') or 'N/D')
+            cat_txt = str(row.get('Categoria', 'Geral') or 'Geral')
+            data_txt = str(row.get('Data', '-') or '-')
+
             cards_html += f"""
             <div style="background: #FFFFFF; border: 1px solid #EEDCCE; border-radius: 16px; overflow: hidden; box-shadow: 0 2px 6px rgba(74,59,50,0.02); display: flex; flex-direction: column;">
-                <img src="{img_url}" alt="{row.get('Titulo', '')}" style="width: 100%; height: 200px; object-fit: cover; border-bottom: 1px solid #EEDCCE;">
+                <img src="{img_url}" alt="{titulo_txt}" style="width: 100%; height: 200px; object-fit: cover; border-bottom: 1px solid #EEDCCE;">
                 <div style="padding: 20px; flex: 1; display: flex; flex-direction: column; justify-content: space-between;">
                     <div>
-                        <span style="background: #F5EBE0; color: #4A3B32; padding: 4px 10px; border-radius: 8px; font-size: 11.5px; font-weight: 600;">{row.get('Categoria', 'Geral')}</span>
-                        <h3 style="margin: 12px 0 6px 0; color: #2C1E1A; font-size: 16px; font-weight: 700;">{row.get('Titulo', 'Sem Título')}</h3>
-                        <p style="margin: 0; color: #8C7A6B; font-size: 13.5px;">Cliente: <strong>{row.get('Cliente', 'N/D')}</strong></p>
-                        <p style="margin: 4px 0 0 0; color: #A09080; font-size: 12.5px;">Data: {row.get('Data', '-')}</p>
+                        <span style="background: #F5EBE0; color: #4A3B32; padding: 4px 10px; border-radius: 8px; font-size: 11.5px; font-weight: 600;">{cat_txt}</span>
+                        <h3 style="margin: 12px 0 6px 0; color: #2C1E1A; font-size: 16px; font-weight: 700;">{titulo_txt}</h3>
+                        <p style="margin: 0; color: #8C7A6B; font-size: 13.5px;">Cliente: <strong>{cliente_txt}</strong></p>
+                        <p style="margin: 4px 0 0 0; color: #A09080; font-size: 12.5px;">Data: {data_txt}</p>
                     </div>
                 </div>
             </div>
@@ -149,7 +254,6 @@ def gerir_portfolio():
             .modal-footer { display: flex; justify-content: flex-end; gap: 12px; border-top: 1px solid var(--borda-bege); padding-top: 20px; margin-top: 20px; flex-wrap: wrap; }
             .btn-secondary { background: #FFFFFF; border: 1px solid var(--borda-bege); color: var(--cor-principal); padding: 10px 20px; border-radius: 10px; cursor: pointer; font-weight: 600; }
 
-            /* Estilos Mobile-First / Responsivo para Telemóveis */
             @media screen and (max-width: 768px) {
                 body { padding: 15px; }
                 .grid-galeria { grid-template-columns: 1fr; gap: 15px; }

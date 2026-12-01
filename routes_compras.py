@@ -1,122 +1,115 @@
-from flask import Blueprint, render_template_string, request, redirect, url_for, send_file, session
+from flask import Blueprint, render_template_string, request, redirect, url_for, send_file
 import pandas as pd
-import os
-import sqlite3
 from io import BytesIO
+from sqlalchemy import text
+from database import engine, get_table_name, ler_tabela, guardar_tabela
 
 compras_bp = Blueprint('compras_bp', __name__)
 
-EXCEL_COMPRAS = 'lista_compras.xlsx'
-DB_PATH = 'cadoces.db'
+COLUNAS_COMPRAS = ['ID', 'Item', 'Quantidade', 'Preco', 'Comprado']
 
-def obter_ficheiro_utilizador(nome_base):
-    email = session.get('user_email', 'admin')
-    if email == 'cadoces023@gmail.com':
-        return nome_base
-    else:
-        email_limpo = email.replace('@', '_at_').replace('.', '_')
-        nome, ext = os.path.splitext(nome_base)
-        return f"{nome}_{email_limpo}{ext}"
 
-def get_db_connection():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
+def carregar_compras():
+    df = ler_tabela('lista_compras.xlsx', COLUNAS_COMPRAS)
+    for col in COLUNAS_COMPRAS:
+        if col not in df.columns:
+            df[col] = False if col == 'Comprado' else (0 if col in ('Quantidade', 'Preco') else '')
+    return df
 
-def carregar_dados(ficheiro_base, colunas_padrao):
-    ficheiro = obter_ficheiro_utilizador(ficheiro_base)
-    if not os.path.exists(ficheiro):
-        df = pd.DataFrame(columns=colunas_padrao)
-        df.to_excel(ficheiro, index=False)
-    return pd.read_excel(ficheiro)
 
-def guardar_dados(ficheiro_base, df):
-    ficheiro = obter_ficheiro_utilizador(ficheiro_base)
-    df.to_excel(ficheiro, index=False)
+def guardar_compras(df):
+    guardar_tabela('lista_compras.xlsx', df)
+
 
 def obter_materiais_bd():
-    """Busca os ingredientes/materiais disponíveis na base de dados"""
+    """Busca os ingredientes/materiais disponíveis na tabela do utilizador no Supabase."""
     materiais = []
+    tabela_ing = get_table_name('ingredientes')
     try:
-        conn = get_db_connection()
-        for tabela in ['ingredientes_db', 'ingredientes', 'materiais']:
-            try:
-                cursor = conn.execute(f"SELECT name FROM sqlite_master WHERE type='table' AND name='{tabela}'")
-                if cursor.fetchone():
-                    rows = conn.execute(f"SELECT nome FROM {tabela} ORDER BY nome").fetchall()
-                    materiais = [row['nome'] for row in rows]
-                    break
-            except Exception:
-                pass
-        conn.close()
-    except Exception:
-        pass
+        with engine.connect() as conn:
+            existe = conn.execute(text("SELECT to_regclass(:tname)"), {"tname": tabela_ing}).scalar()
+            if existe:
+                rows = conn.execute(text(f'SELECT DISTINCT nome FROM "{tabela_ing}" WHERE nome IS NOT NULL AND TRIM(nome) != \'\' ORDER BY nome')).mappings().all()
+                materiais = [str(r['nome']).strip() for r in rows]
+    except Exception as e:
+        print(f"Erro ao obter materiais no Supabase: {e}")
     return materiais
 
+
 def atualizar_material_e_stock_bd(nome_item, novo_preco, qtd_adicionada):
-    """Atualiza o preço unitário e soma a quantidade comprada ao stock na base de dados de ingredientes"""
+    """Atualiza o preço unitário e soma a quantidade comprada ao stock na tabela de ingredientes do Supabase."""
     if not nome_item:
         return
+    tabela_ing = get_table_name('ingredientes')
     try:
-        conn = get_db_connection()
-        for tabela in ['ingredientes_db', 'ingredientes', 'materiais']:
-            try:
-                cursor = conn.execute(f"SELECT name FROM sqlite_master WHERE type='table' AND name='{tabela}'")
-                if cursor.fetchone():
-                    colunas = [col['name'] for col in conn.execute(f"PRAGMA table_info({tabela})").fetchall()]
-                    
-                    # Atualizar o preço (valor ou preco)
-                    if novo_preco > 0:
-                        for col_preco in ['valor', 'preco']:
-                            if col_preco in colunas:
-                                conn.execute(f"UPDATE {tabela} SET {col_preco} = ? WHERE LOWER(TRIM(nome)) = LOWER(TRIM(?))", (float(novo_preco), nome_item))
-                    
-                    # Atualizar o stock e stock_unidades se aplicável
-                    if qtd_adicionada > 0:
-                        if 'stock_unidades' in colunas and 'quantidade' in colunas:
-                            # Se usa stock por unidades, incrementa stock_unidades e recalcula stock total
-                            conn.execute(f"""
-                                UPDATE {tabela} 
-                                SET stock_unidades = COALESCE(stock_unidades, 0) + ?,
-                                    stock = (COALESCE(stock_unidades, 0) + ?) * COALESCE(quantidade, 1)
-                                WHERE LOWER(TRIM(nome)) = LOWER(TRIM(?))
-                            """, (float(qtd_adicionada), float(qtd_adicionada), nome_item))
-                        else:
-                            for col_stock in ['stock', 'quantidade', 'existencias']:
-                                if col_stock in colunas:
-                                    conn.execute(f"UPDATE {tabela} SET {col_stock} = COALESCE({col_stock}, 0) + ? WHERE LOWER(TRIM(nome)) = LOWER(TRIM(?))", (float(qtd_adicionada), nome_item))
-                                    break
-                                    
-                    conn.commit()
-            except Exception as ex:
-                print(f"Erro na tabela {tabela}:", ex)
-        conn.close()
+        with engine.begin() as conn:
+            existe = conn.execute(text("SELECT to_regclass(:tname)"), {"tname": tabela_ing}).scalar()
+            if not existe:
+                return
+
+            cols_info = conn.execute(text("""
+                SELECT column_name
+                FROM information_schema.columns
+                WHERE table_schema = 'public' AND table_name = :tname
+            """), {"tname": tabela_ing}).scalars().all()
+            colunas = [str(c).lower() for c in cols_info]
+
+            if novo_preco and float(novo_preco) > 0:
+                for col_preco in ['valor', 'preco']:
+                    if col_preco in colunas:
+                        conn.execute(
+                            text(f'UPDATE "{tabela_ing}" SET "{col_preco}" = :preco WHERE LOWER(TRIM(nome)) = LOWER(TRIM(:nome))'),
+                            {"preco": float(novo_preco), "nome": nome_item}
+                        )
+
+            if qtd_adicionada and float(qtd_adicionada) > 0:
+                if 'stock_unidades' in colunas and 'quantidade' in colunas:
+                    conn.execute(text(f"""
+                        UPDATE "{tabela_ing}"
+                        SET stock_unidades = COALESCE(stock_unidades, 0) + :qtd,
+                            stock = (COALESCE(stock_unidades, 0) + :qtd) * COALESCE(quantidade, 1)
+                        WHERE LOWER(TRIM(nome)) = LOWER(TRIM(:nome))
+                    """), {"qtd": float(qtd_adicionada), "nome": nome_item})
+                else:
+                    for col_stock in ['stock', 'quantidade', 'existencias']:
+                        if col_stock in colunas:
+                            conn.execute(
+                                text(f'UPDATE "{tabela_ing}" SET "{col_stock}" = COALESCE("{col_stock}", 0) + :qtd WHERE LOWER(TRIM(nome)) = LOWER(TRIM(:nome))'),
+                                {"qtd": float(qtd_adicionada), "nome": nome_item}
+                            )
+                            break
     except Exception as e:
-        print("Aviso ao sincronizar stock e materiais:", e)
+        print(f"Aviso ao sincronizar stock e materiais no Supabase: {e}")
+
 
 @compras_bp.route("/compras")
 def gerir_compras():
-    df = carregar_dados(EXCEL_COMPRAS, ['ID', 'Item', 'Quantidade', 'Preco', 'Comprado'])
+    df = carregar_compras()
     materiais_disponiveis = obter_materiais_bd()
-    
+
     total_itens = len(df)
     pendentes_count = 0
     comprados_count = 0
     valor_pendente = 0.0
     valor_comprado = 0.0
     valor_total = 0.0
-    
+
     linhas_tabela = ""
-    
+
     if not df.empty:
         for idx, row in df.iterrows():
-            id_item = row.get('ID', idx)
+            id_item = row.get('ID', idx + 1)
             nome = str(row.get('Item', ''))
-            qtd = float(row.get('Quantidade', 1) or 1)
-            preco = float(row.get('Preco', 0) or 0)
+            qtd = float(pd.to_numeric(row.get('Quantidade', 1), errors='coerce') or 1)
+            preco = float(pd.to_numeric(row.get('Preco', 0), errors='coerce') or 0)
             subtotal = qtd * preco
-            comprado = bool(row.get('Comprado', False))
-            
+
+            val_comp = row.get('Comprado', False)
+            if isinstance(val_comp, str):
+                comprado = val_comp.strip().lower() in ('true', '1', 'yes', 'sim')
+            else:
+                comprado = bool(val_comp) if pd.notna(val_comp) else False
+
             valor_total += subtotal
             if comprado:
                 comprados_count += 1
@@ -124,9 +117,9 @@ def gerir_compras():
             else:
                 pendentes_count += 1
                 valor_pendente += subtotal
-                
+
             estado_checked = "checked" if comprado else ""
-            
+
             linhas_tabela += f"""
             <tr class="linha-item" data-texto="{nome.lower()}">
                 <td data-label="Estado">
@@ -135,7 +128,7 @@ def gerir_compras():
                 <td data-label="Item" style="font-weight: 600; color: #4A3B32; text-decoration: {'line-through' if comprado else 'none'};">{nome}</td>
                 <td data-label="Qtd a Comprar">{qtd}</td>
                 <td data-label="Preço Unit. (€)">
-                    <form action="/compras/atualizar_preco/{id_item}" method="POST" style="display:inline; display: flex; gap: 6px; align-items: center; justify-content: flex-end;">
+                    <form action="/compras/atualizar_preco/{id_item}" method="POST" style="display:flex; gap: 6px; align-items: center; justify-content: flex-end;">
                         <input type="number" step="0.01" name="preco" value="{preco:.2f}" style="width: 80px; padding: 4px 8px; border: 1px solid #EEDCCE; border-radius: 6px; font-size: 13px;" />
                         <button type="submit" style="background: #D99B6A; color: white; border: none; padding: 4px 8px; border-radius: 6px; cursor: pointer; font-size: 11px; font-weight: bold;" title="Guardar Preço e Atualizar BD">💾</button>
                     </form>
@@ -149,9 +142,8 @@ def gerir_compras():
 
     options_materiais = "".join([f'<option value="{m}">{m}</option>' for m in materiais_disponiveis])
 
-    conteudo_principal = ""
     if df.empty:
-        conteudo_principal = f"""
+        conteudo_principal = """
         <div class="empty-state">
             <div class="empty-icon">🛒</div>
             <h2>Lista de compras vazia</h2>
@@ -307,7 +299,7 @@ def gerir_compras():
             <div class="modal-content">
                 <span class="close-btn" onclick="fecharModal()">&times;</span>
                 <h2 style="margin-top:0; color:#2C1E1A; font-size:20px;">Adicionar à Lista de Compras</h2>
-                
+
                 <form action="/compras/adicionar" method="POST">
                     <div class="form-group">
                         <label>Selecionar da Base de Dados de Materiais</label>
@@ -357,38 +349,37 @@ def gerir_compras():
     </html>
     """)
 
+
 @compras_bp.route("/compras/adicionar", methods=["POST"])
 def adicionar_compra():
     item_raw = request.form.get("item") or request.form.get("item_select")
     qtd = float(request.form.get("quantidade", 1) or 1)
     preco = float(request.form.get("preco", 0) or 0)
-    
+
     if not item_raw:
         return redirect(url_for('compras_bp.gerir_compras'))
 
     item_nome = item_raw.strip()
-    df = carregar_dados(EXCEL_COMPRAS, ['ID', 'Item', 'Quantidade', 'Preco', 'Comprado'])
-    
-    # Verificar se o item já existe na lista de compras (evitar duplicados)
+    df = carregar_compras()
+
     if not df.empty and 'Item' in df.columns:
-        duplicado = df[df['Item'].str.strip().str.lower() == item_nome.lower()]
+        duplicado = df[df['Item'].astype(str).str.strip().str.lower() == item_nome.lower()]
         if not duplicado.empty:
             idx = duplicado.index[0]
-            # Se já existe, soma a quantidade e atualiza o preço se for maior que zero
-            qtd_atual = float(df.loc[idx, 'Quantidade'] or 0)
+            qtd_atual = float(pd.to_numeric(df.loc[idx, 'Quantidade'], errors='coerce') or 0)
             df.loc[idx, 'Quantidade'] = qtd_atual + qtd
             if preco > 0:
                 df.loc[idx, 'Preco'] = preco
-            guardar_dados(EXCEL_COMPRAS, df)
-            
+            guardar_compras(df)
+
             if preco > 0:
                 atualizar_material_e_stock_bd(item_nome, preco, 0)
-                
+
             return redirect(url_for('compras_bp.gerir_compras'))
 
-    # Se não existe, cria um novo registo
-    novo_id = int(df['ID'].max()) + 1 if not df.empty and 'ID' in df.columns and not df['ID'].dropna().empty else 1
-    
+    ids_num = pd.to_numeric(df['ID'], errors='coerce').dropna() if not df.empty and 'ID' in df.columns else pd.Series(dtype=float)
+    novo_id = int(ids_num.max()) + 1 if not ids_num.empty else 1
+
     nova_linha = {
         'ID': novo_id,
         'Item': item_nome,
@@ -397,63 +388,75 @@ def adicionar_compra():
         'Comprado': False
     }
     df = pd.concat([df, pd.DataFrame([nova_linha])], ignore_index=True)
-    guardar_dados(EXCEL_COMPRAS, df)
-    
+    guardar_compras(df)
+
     if preco > 0:
         atualizar_material_e_stock_bd(item_nome, preco, 0)
-        
+
     return redirect(url_for('compras_bp.gerir_compras'))
+
 
 @compras_bp.route("/compras/atualizar_preco/<int:id_item>", methods=["POST"])
 def atualizar_preco_compra(id_item):
     novo_preco = float(request.form.get("preco", 0) or 0)
-    df = carregar_dados(EXCEL_COMPRAS, ['ID', 'Item', 'Quantidade', 'Preco', 'Comprado'])
-    
+    df = carregar_compras()
+
     if not df.empty:
-        idx = df[df['ID'] == id_item].index
+        idx = df[pd.to_numeric(df['ID'], errors='coerce') == float(id_item)].index
         if not idx.empty:
             nome_item = str(df.loc[idx, 'Item'].values[0])
             df.loc[idx, 'Preco'] = novo_preco
-            guardar_dados(EXCEL_COMPRAS, df)
-            
-            # Atualiza o preço automaticamente na base de dados de ingredientes
+            guardar_compras(df)
+
             atualizar_material_e_stock_bd(nome_item, novo_preco, 0)
-            
+
     return redirect(url_for('compras_bp.gerir_compras'))
+
 
 @compras_bp.route("/compras/toggle/<int:id_item>")
 def toggle_compra(id_item):
-    df = carregar_dados(EXCEL_COMPRAS, ['ID', 'Item', 'Quantidade', 'Preco', 'Comprado'])
+    df = carregar_compras()
     if not df.empty:
-        idx = df[df['ID'] == id_item].index
+        idx = df[pd.to_numeric(df['ID'], errors='coerce') == float(id_item)].index
         if not idx.empty:
-            estado_atual = bool(df.loc[idx, 'Comprado'].values[0])
+            val_atual = df.loc[idx, 'Comprado'].values[0]
+            if isinstance(val_atual, str):
+                estado_atual = val_atual.strip().lower() in ('true', '1', 'yes', 'sim')
+            else:
+                estado_atual = bool(val_atual) if pd.notna(val_atual) else False
+
             novo_estado = not estado_atual
             df.loc[idx, 'Comprado'] = novo_estado
-            guardar_dados(EXCEL_COMPRAS, df)
-            
-            # Se for marcado como comprado, atualiza o preço e soma ao stock automaticamente
+            guardar_compras(df)
+
             if novo_estado:
                 nome_item = str(df.loc[idx, 'Item'].values[0])
-                qtd = float(df.loc[idx, 'Quantidade'].values[0] or 0)
-                preco = float(df.loc[idx, 'Preco'].values[0] or 0)
+                qtd = float(pd.to_numeric(df.loc[idx, 'Quantidade'].values[0], errors='coerce') or 0)
+                preco = float(pd.to_numeric(df.loc[idx, 'Preco'].values[0], errors='coerce') or 0)
                 atualizar_material_e_stock_bd(nome_item, preco, qtd)
-                
+
     return redirect(url_for('compras_bp.gerir_compras'))
+
 
 @compras_bp.route("/compras/apagar/<int:id_item>")
 def apagar_compra(id_item):
-    df = carregar_dados(EXCEL_COMPRAS, ['ID', 'Item', 'Quantidade', 'Preco', 'Comprado'])
+    df = carregar_compras()
     if not df.empty:
-        df = df[df['ID'] != id_item]
-        guardar_dados(EXCEL_COMPRAS, df)
+        df = df[pd.to_numeric(df['ID'], errors='coerce') != float(id_item)]
+        guardar_compras(df)
     return redirect(url_for('compras_bp.gerir_compras'))
+
 
 @compras_bp.route("/compras/exportar")
 def exportar_compras():
-    df = carregar_dados(EXCEL_COMPRAS, ['ID', 'Item', 'Quantidade', 'Preco', 'Comprado'])
+    df = carregar_compras()
     output = BytesIO()
     with pd.ExcelWriter(output, engine='openpyxl') as writer:
         df.to_excel(writer, index=False, sheet_name='Lista de Compras')
     output.seek(0)
-    return send_file(output, mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', as_attachment=True, download_name='lista_compras.xlsx')
+    return send_file(
+        output,
+        mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        as_attachment=True,
+        download_name='lista_compras.xlsx'
+    )

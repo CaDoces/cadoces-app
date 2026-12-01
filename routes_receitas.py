@@ -1,34 +1,50 @@
 from flask import Blueprint, render_template_string, request, redirect, url_for, session
-import sqlite3
-import pandas as pd
 import os
 import json
+import requests
 
 receitas_bp = Blueprint('receitas_bp', __name__)
 
-DB_PATH = 'cadoces.db'
-EXCEL_MAO_OBRA = 'mao_de_obra.xlsx'
-EXCEL_CONFIG = 'config_mao_obra.xlsx'
+TABELA_RECEITAS = 'receitas'
+TABELA_INGREDIENTES = 'ingredientes_db'
 
-def obter_ficheiro_utilizador(nome_base):
-    email = session.get('user_email', 'admin')
+
+def _utilizador_atual():
+    return (session.get('user_email') or '').strip().lower()
+
+
+def _chave_utilizador():
+    email = _utilizador_atual()
     if email == 'cadoces023@gmail.com':
-        return nome_base
-    else:
-        email_limpo = email.replace('@', '_at_').replace('.', '_')
-        nome, ext = os.path.splitext(nome_base)
-        return f"{nome}_{email_limpo}{ext}"
+        return 'admin'
+    return email.replace('@', '_at_').replace('.', '_')
 
-def obter_valor_hora():
-    ficheiro = obter_ficheiro_utilizador(EXCEL_CONFIG)
-    if os.path.exists(ficheiro):
-        try:
-            df = pd.read_excel(ficheiro)
-            if not df.empty and 'ValorHora' in df.columns:
-                return float(df.iloc[0]['ValorHora'] or 8.00)
-        except Exception:
-            pass
-    return 8.00
+
+def _sb_config():
+    url = (os.environ.get('SUPABASE_URL') or session.get('supabase_url') or '').strip().rstrip('/')
+    key = (
+        os.environ.get('SUPABASE_SERVICE_ROLE_KEY')
+        or os.environ.get('SUPABASE_SERVICE_KEY')
+        or os.environ.get('SUPABASE_KEY')
+        or os.environ.get('SUPABASE_ANON_KEY')
+        or session.get('supabase_key')
+        or ''
+    ).strip()
+    if not url or not key:
+        return None, None
+    return url, key
+
+
+def _sb_headers(key, prefer=None):
+    headers = {
+        'apikey': key,
+        'Authorization': f'Bearer {key}',
+        'Content-Type': 'application/json',
+    }
+    if prefer:
+        headers['Prefer'] = prefer
+    return headers
+
 
 def parse_float_seguro(val, default=0.0):
     if val is None or val == "":
@@ -38,6 +54,7 @@ def parse_float_seguro(val, default=0.0):
     except (ValueError, TypeError):
         return default
 
+
 def parse_int_seguro(val, default=0):
     if val is None or val == "":
         return default
@@ -46,86 +63,75 @@ def parse_int_seguro(val, default=0):
     except (ValueError, TypeError):
         return default
 
-def get_db_connection():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
 
-def inicializar_tabelas():
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute('''
-        CREATE TABLE IF NOT EXISTS receitas (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_email TEXT,
-            nome TEXT,
-            categoria TEXT,
-            descricao TEXT,
-            preparacao TEXT,
-            notas TEXT,
-            tempo INTEGER,
-            ingredientes_usados TEXT,
-            custo_total REAL
-        )
-    ''')
-    
-    colunas_necessarias = {
-        'user_email': 'TEXT',
-        'nome': 'TEXT',
-        'categoria': 'TEXT',
-        'descricao': 'TEXT',
-        'preparacao': 'TEXT',
-        'notas': 'TEXT',
-        'tempo': 'INTEGER DEFAULT 0',
-        'ingredientes_usados': 'TEXT',
-        'custo_total': 'REAL DEFAULT 0.0'
-    }
-    
-    cursor.execute("PRAGMA table_info(receitas)")
-    colunas_existentes = {row['name'] for row in cursor.fetchall()}
-    
-    for col, tipo in colunas_necessarias.items():
-        if col not in colunas_existentes:
-            try:
-                cursor.execute(f"ALTER TABLE receitas ADD COLUMN {col} {tipo}")
-            except sqlite3.OperationalError:
-                pass
+def _normalizar_receita(row):
+    item = dict(row)
+    if 'id' not in item and 'ID' in item:
+        item['id'] = item['ID']
+    return item
 
-    conn.commit()
-    conn.close()
-
-inicializar_tabelas()
 
 def carregar_receitas(user_email):
-    inicializar_tabelas()
-    conn = get_db_connection()
-    receitas = conn.execute(
-        'SELECT * FROM receitas WHERE user_email = ?', 
-        (user_email,)
-    ).fetchall()
-    conn.close()
-    return receitas
+    url, key = _sb_config()
+    if not url or not user_email:
+        return []
+
+    email_norm = user_email.strip().lower()
+    chave_usr = _chave_utilizador()
+    try:
+        resp = requests.get(
+            f"{url}/rest/v1/{TABELA_RECEITAS}",
+            headers=_sb_headers(key),
+            params={'user_email': f'eq.{email_norm}', 'select': '*'},
+            timeout=10,
+        )
+        if resp.status_code == 200:
+            dados = resp.json() or []
+            if not dados and chave_usr:
+                resp2 = requests.get(
+                    f"{url}/rest/v1/{TABELA_RECEITAS}",
+                    headers=_sb_headers(key),
+                    params={'user_key': f'eq.{chave_usr}', 'select': '*'},
+                    timeout=10,
+                )
+                if resp2.status_code == 200:
+                    dados = resp2.json() or []
+            return [_normalizar_receita(r) for r in dados]
+    except Exception as e:
+        print(f"[Supabase receitas SELECT erro]: {e}")
+    return []
+
 
 def carregar_ingredientes_detalhes(user_email):
-    conn = get_db_connection()
+    url, key = _sb_config()
     ingredientes_dict = {}
-    try:
-        cursor = conn.execute(
-            'SELECT nome, quantidade, valor FROM ingredientes_db WHERE user_email = ?', 
-            (user_email,)
-        )
-        for row in cursor.fetchall():
-            nome = row['nome']
-            if nome:
-                quantidade = parse_float_seguro(row['quantidade'], 1.0)
-                valor = parse_float_seguro(row['valor'], 0.0)
-                custo_unitario = (valor / quantidade) if quantidade > 0 else 0.0
-                ingredientes_dict[nome] = {"custo_unitario": custo_unitario}
-    except Exception as e:
-        print("Erro ao carregar ingredientes:", e)
-    finally:
-        conn.close()
+    if not url or not user_email:
+        return ingredientes_dict
+
+    email_norm = user_email.strip().lower()
+    for tabela in (TABELA_INGREDIENTES, 'ingredientes'):
+        try:
+            resp = requests.get(
+                f"{url}/rest/v1/{tabela}",
+                headers=_sb_headers(key),
+                params={'user_email': f'eq.{email_norm}', 'select': '*'},
+                timeout=10,
+            )
+            if resp.status_code == 200:
+                dados = resp.json() or []
+                for row in dados:
+                    nome = row.get('nome') or row.get('Nome')
+                    if nome:
+                        quantidade = parse_float_seguro(row.get('quantidade', row.get('Quantidade', 1.0)), 1.0)
+                        valor = parse_float_seguro(row.get('valor', row.get('Valor', row.get('Preco', 0.0))), 0.0)
+                        custo_unitario = (valor / quantidade) if quantidade > 0 else 0.0
+                        ingredientes_dict[str(nome)] = {"custo_unitario": custo_unitario}
+                if ingredientes_dict:
+                    break
+        except Exception as e:
+            print(f"[Supabase ingredientes SELECT erro em {tabela}]: {e}")
     return ingredientes_dict
+
 
 HTML_TEMPLATE = """
 <!DOCTYPE html>
@@ -493,6 +499,7 @@ EDITAR_TEMPLATE = """
 </html>
 """
 
+
 @receitas_bp.route("/receitas")
 def listar_receitas():
     user_email = session.get('user_email')
@@ -501,16 +508,16 @@ def listar_receitas():
 
     lista_receitas = carregar_receitas(user_email)
     ingredientes_dict = carregar_ingredientes_detalhes(user_email)
-    
+
     linhas_tabela = ""
     if lista_receitas:
         for row in lista_receitas:
-            row_keys = row.keys()
-            categoria_txt = row['categoria'] if 'categoria' in row_keys and row['categoria'] else 'Geral'
-            descricao_txt = row['descricao'] if 'descricao' in row_keys and row['descricao'] else '-'
-            custo_total = parse_float_seguro(row['custo_total'] if 'custo_total' in row_keys else 0, 0.0)
-            minutos = parse_int_seguro(row['tempo'] if 'tempo' in row_keys else 0, 0)
-            
+            rec_id = row.get('id')
+            categoria_txt = row.get('categoria') or 'Geral'
+            descricao_txt = row.get('descricao') or '-'
+            custo_total = parse_float_seguro(row.get('custo_total', 0), 0.0)
+            minutos = parse_int_seguro(row.get('tempo', 0), 0)
+
             if minutos >= 60:
                 h = int(minutos // 60)
                 m = int(minutos % 60)
@@ -520,15 +527,15 @@ def listar_receitas():
 
             linhas_tabela += f"""
             <tr>
-                <td data-label="Nome da Receita"><strong>{row['nome'] or 'Sem Nome'}</strong></td>
+                <td data-label="Nome da Receita"><strong>{row.get('nome') or 'Sem Nome'}</strong></td>
                 <td data-label="Categoria"><span style="background: #F5EBE0; padding: 4px 10px; border-radius: 6px; font-size: 12px; font-weight: 600; color: #734D2E;">{categoria_txt}</span></td>
                 <td data-label="Descrição">{descricao_txt}</td>
                 <td data-label="Tempo de Produção">{tempo_str}</td>
                 <td data-label="Custo Total" class="cost-val">€{custo_total:.2f}</td>
                 <td data-label="Ações">
                     <div class="action-icons">
-                        <a href="{url_for('receitas_bp.editar_receita', id=row['id'])}" class="action-btn" title="Editar">✏</a>
-                        <form action="{url_for('receitas_bp.apagar_receita', id=row['id'])}" method="POST" style="margin:0;" onsubmit="return confirm('Tens a certeza que deseja apagar esta receita?');">
+                        <a href="{url_for('receitas_bp.editar_receita', id=rec_id)}" class="action-btn" title="Editar">✏</a>
+                        <form action="{url_for('receitas_bp.apagar_receita', id=rec_id)}" method="POST" style="margin:0;" onsubmit="return confirm('Tens a certeza que deseja apagar esta receita?');">
                             <button type="submit" class="action-btn delete" title="Apagar">🗑️</button>
                         </form>
                     </div>
@@ -546,51 +553,49 @@ def listar_receitas():
         custos_js=custos_js
     )
 
+
 @receitas_bp.route("/receitas/adicionar", methods=["POST"])
 def adicionar_receita():
     user_email = session.get('user_email')
     if not user_email:
         return redirect('/')
 
-    inicializar_tabelas()
+    url, key = _sb_config()
+    if not url:
+        return redirect(url_for('receitas_bp.listar_receitas'))
 
+    email_norm = user_email.strip().lower()
     nome = request.form.get("nome", "").strip()
     categoria = request.form.get("categoria", "Geral").strip()
     descricao = request.form.get("descricao", "").strip()
     tempo = parse_int_seguro(request.form.get("tempo"), 0)
     preparacao = request.form.get("preparacao", "").strip()
     notas = request.form.get("notas", "").strip()
-    
+
     ingredientes_selecionados = request.form.getlist("ingrediente[]")
     quantidades_inseridas = request.form.getlist("quantidade[]")
     unidades_inseridas = request.form.getlist("unidade[]")
-    
+
     ingredientes_info = carregar_ingredientes_detalhes(user_email)
-    
+
     custo_total_calculado = 0.0
     lista_ing_final = []
-    
+
     for ing, qtd, und in zip(ingredientes_selecionados, quantidades_inseridas, unidades_inseridas):
         if ing and ing.strip():
             ing_limpo = ing.strip()
             qtd_num = parse_float_seguro(qtd, 0.0)
             und_txt = und.strip() if und else ""
             lista_ing_final.append(f"{qtd_num} {und_txt} {ing_limpo}".strip())
-            
+
             if ing_limpo in ingredientes_info:
                 custo_total_calculado += ingredientes_info[ing_limpo]["custo_unitario"] * qtd_num
-            
+
     ingredientes_str = " | ".join(lista_ing_final)
-    
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    
-    # Verificar colunas existentes para compatibilidade com esquemas antigos
-    cursor.execute("PRAGMA table_info(receitas)")
-    colunas_tabela = {row['name'] for row in cursor.fetchall()}
-    
-    dados_inserir = {
-        'user_email': user_email,
+
+    payload = {
+        'user_email': email_norm,
+        'user_key': _chave_utilizador(),
         'nome': nome,
         'categoria': categoria,
         'descricao': descricao,
@@ -600,17 +605,21 @@ def adicionar_receita():
         'ingredientes_usados': ingredientes_str,
         'custo_total': custo_total_calculado
     }
-    if 'mao_de_obra_usada' in colunas_tabela:
-        dados_inserir['mao_de_obra_usada'] = ''
-        
-    cols = ", ".join(dados_inserir.keys())
-    placeholders = ", ".join(["?"] * len(dados_inserir))
-    
-    cursor.execute(f"INSERT INTO receitas ({cols}) VALUES ({placeholders})", list(dados_inserir.values()))
-    conn.commit()
-    conn.close()
-    
+
+    try:
+        resp = requests.post(
+            f"{url}/rest/v1/{TABELA_RECEITAS}",
+            headers=_sb_headers(key, prefer='return=minimal'),
+            json=payload,
+            timeout=10,
+        )
+        if resp.status_code not in (200, 201, 204):
+            print(f"[Supabase receitas INSERT erro] ({resp.status_code}): {resp.text}")
+    except Exception as e:
+        print(f"[Supabase receitas INSERT exceção]: {e}")
+
     return redirect(url_for('receitas_bp.listar_receitas'))
+
 
 @receitas_bp.route("/receitas/editar/<int:id>", methods=["GET"])
 def editar_receita(id):
@@ -618,10 +627,25 @@ def editar_receita(id):
     if not user_email:
         return redirect('/')
 
-    inicializar_tabelas()
-    conn = get_db_connection()
-    receita = conn.execute('SELECT * FROM receitas WHERE id = ? AND user_email = ?', (id, user_email)).fetchone()
-    conn.close()
+    url, key = _sb_config()
+    if not url:
+        return redirect(url_for('receitas_bp.listar_receitas'))
+
+    email_norm = user_email.strip().lower()
+    receita = None
+    try:
+        resp = requests.get(
+            f"{url}/rest/v1/{TABELA_RECEITAS}",
+            headers=_sb_headers(key),
+            params={'id': f'eq.{id}', 'user_email': f'eq.{email_norm}', 'select': '*'},
+            timeout=10,
+        )
+        if resp.status_code == 200:
+            dados = resp.json() or []
+            if dados:
+                receita = _normalizar_receita(dados[0])
+    except Exception as e:
+        print(f"[Supabase receitas GET id erro]: {e}")
 
     if not receita:
         return redirect(url_for('receitas_bp.listar_receitas'))
@@ -630,7 +654,7 @@ def editar_receita(id):
     custos_js = json.dumps(ingredientes_info)
 
     ingredientes_atuais = []
-    ingredientes_str = receita['ingredientes_usados'] if 'ingredientes_usados' in receita.keys() and receita['ingredientes_usados'] else ""
+    ingredientes_str = receita.get('ingredientes_usados') or ""
     if ingredientes_str:
         partes = ingredientes_str.split(" | ")
         for p in partes:
@@ -652,52 +676,72 @@ def editar_receita(id):
         ingredientes_atuais_json=json.dumps(ingredientes_atuais)
     )
 
+
 @receitas_bp.route("/receitas/atualizar/<int:id>", methods=["POST"])
 def atualizar_receita(id):
     user_email = session.get('user_email')
     if not user_email:
         return redirect('/')
 
-    inicializar_tabelas()
+    url, key = _sb_config()
+    if not url:
+        return redirect(url_for('receitas_bp.listar_receitas'))
 
+    email_norm = user_email.strip().lower()
     nome = request.form.get("nome", "").strip()
     categoria = request.form.get("categoria", "Geral").strip()
     descricao = request.form.get("descricao", "").strip()
     tempo = parse_int_seguro(request.form.get("tempo"), 0)
     preparacao = request.form.get("preparacao", "").strip()
     notas = request.form.get("notas", "").strip()
-    
+
     ingredientes_selecionados = request.form.getlist("ingrediente[]")
     quantidades_inseridas = request.form.getlist("quantidade[]")
     unidades_inseridas = request.form.getlist("unidade[]")
-    
+
     ingredientes_info = carregar_ingredientes_detalhes(user_email)
-    
+
     custo_total_calculado = 0.0
     lista_ing_final = []
-    
+
     for ing, qtd, und in zip(ingredientes_selecionados, quantidades_inseridas, unidades_inseridas):
         if ing and ing.strip():
             ing_limpo = ing.strip()
             qtd_num = parse_float_seguro(qtd, 0.0)
             und_txt = und.strip() if und else ""
             lista_ing_final.append(f"{qtd_num} {und_txt} {ing_limpo}".strip())
-            
+
             if ing_limpo in ingredientes_info:
                 custo_total_calculado += ingredientes_info[ing_limpo]["custo_unitario"] * qtd_num
-            
+
     ingredientes_str = " | ".join(lista_ing_final)
 
-    conn = get_db_connection()
-    conn.execute('''
-        UPDATE receitas
-        SET nome = ?, categoria = ?, descricao = ?, preparacao = ?, notas = ?, tempo = ?, ingredientes_usados = ?, custo_total = ?
-        WHERE id = ? AND user_email = ?
-    ''', (nome, categoria, descricao, preparacao, notas, tempo, ingredientes_str, custo_total_calculado, id, user_email))
-    conn.commit()
-    conn.close()
+    updates = {
+        'nome': nome,
+        'categoria': categoria,
+        'descricao': descricao,
+        'preparacao': preparacao,
+        'notas': notas,
+        'tempo': tempo,
+        'ingredientes_usados': ingredientes_str,
+        'custo_total': custo_total_calculado
+    }
+
+    try:
+        resp = requests.patch(
+            f"{url}/rest/v1/{TABELA_RECEITAS}",
+            headers=_sb_headers(key, prefer='return=minimal'),
+            params={'id': f'eq.{id}', 'user_email': f'eq.{email_norm}'},
+            json=updates,
+            timeout=10,
+        )
+        if resp.status_code not in (200, 204):
+            print(f"[Supabase receitas PATCH erro] ({resp.status_code}): {resp.text}")
+    except Exception as e:
+        print(f"[Supabase receitas PATCH exceção]: {e}")
 
     return redirect(url_for('receitas_bp.listar_receitas'))
+
 
 @receitas_bp.route("/receitas/apagar/<int:id>", methods=["POST"])
 def apagar_receita(id):
@@ -705,9 +749,21 @@ def apagar_receita(id):
     if not user_email:
         return redirect('/')
 
-    conn = get_db_connection()
-    conn.execute('DELETE FROM receitas WHERE id = ? AND user_email = ?', (id, user_email))
-    conn.commit()
-    conn.close()
+    url, key = _sb_config()
+    if not url:
+        return redirect(url_for('receitas_bp.listar_receitas'))
+
+    email_norm = user_email.strip().lower()
+    try:
+        resp = requests.delete(
+            f"{url}/rest/v1/{TABELA_RECEITAS}",
+            headers=_sb_headers(key),
+            params={'id': f'eq.{id}', 'user_email': f'eq.{email_norm}'},
+            timeout=10,
+        )
+        if resp.status_code not in (200, 204):
+            print(f"[Supabase receitas DELETE erro] ({resp.status_code}): {resp.text}")
+    except Exception as e:
+        print(f"[Supabase receitas DELETE exceção]: {e}")
 
     return redirect(url_for('receitas_bp.listar_receitas'))

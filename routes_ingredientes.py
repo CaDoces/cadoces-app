@@ -1,6 +1,7 @@
 import os
-import pandas as pd
 import sqlite3
+import pandas as pd
+import requests
 from flask import Blueprint, redirect, render_template_string, request, send_file, url_for, session
 
 try:
@@ -10,13 +11,40 @@ except ImportError:
         return filename
 
 SHEET_NAME = "Ingredientes"
+TABLE_NAME = "ingredientes_db"
 
 ingredientes_bp = Blueprint('ingredientes_bp', __name__)
+
+
+def _get_supabase_config():
+    url = (os.environ.get("SUPABASE_URL") or "").strip().rstrip("/")
+    key = (
+        os.environ.get("SUPABASE_SERVICE_ROLE_KEY")
+        or os.environ.get("SUPABASE_KEY")
+        or os.environ.get("SUPABASE_ANON_KEY")
+        or ""
+    ).strip()
+    if url and key:
+        return url, key
+    return None, None
+
+
+def _supabase_headers(key, prefer=None):
+    headers = {
+        "apikey": key,
+        "Authorization": f"Bearer {key}",
+        "Content-Type": "application/json",
+    }
+    if prefer:
+        headers["Prefer"] = prefer
+    return headers
+
 
 def get_db_connection():
     conn = sqlite3.connect('cadoces.db')
     conn.row_factory = sqlite3.Row
     return conn
+
 
 def parse_val(val):
     if pd.isna(val):
@@ -33,7 +61,36 @@ def parse_val(val):
     except ValueError:
         return 0.0
 
+
+def _normalizar_linha_ingrediente(row):
+    return {
+        "original_index": row.get("id", row.get("original_index")),
+        "nome": str(row.get("nome") or ""),
+        "unidade": str(row.get("unidade") or ""),
+        "quantidade": parse_val(row.get("quantidade", 1)),
+        "valor": parse_val(row.get("valor", 0)),
+        "stock": parse_val(row.get("stock", 0)),
+        "stock_unidades": parse_val(row.get("stock_unidades", 0)),
+        "alergenios": str(row.get("alergenios") or ""),
+    }
+
+
 def carregar_dados_db(user_email):
+    sb_url, sb_key = _get_supabase_config()
+    if sb_url and sb_key:
+        resp = requests.get(
+            f"{sb_url}/rest/v1/{TABLE_NAME}",
+            headers=_supabase_headers(sb_key),
+            params={
+                "user_email": f"eq.{user_email}",
+                "select": "id,nome,unidade,quantidade,valor,stock,stock_unidades,alergenios",
+                "order": "id.asc",
+            },
+            timeout=15,
+        )
+        resp.raise_for_status()
+        return [_normalizar_linha_ingrediente(r) for r in resp.json()]
+
     conn = get_db_connection()
     cursor = conn.cursor()
     cursor.execute('''
@@ -61,11 +118,188 @@ def carregar_dados_db(user_email):
     except sqlite3.OperationalError:
         pass
 
-    cursor.execute("SELECT id as original_index, nome, unidade, quantidade, valor, stock, stock_unidades, alergenios FROM ingredientes_db WHERE user_email = ?", (user_email,))
+    cursor.execute(
+        "SELECT id as original_index, nome, unidade, quantidade, valor, stock, stock_unidades, alergenios FROM ingredientes_db WHERE user_email = ?",
+        (user_email,),
+    )
     rows = cursor.fetchall()
     conn.close()
-    
     return [dict(row) for row in rows]
+
+
+def _existe_ingrediente_nome(user_email, nome, excluir_id=None):
+    nome_limpo = nome.strip().lower()
+    if not nome_limpo:
+        return False
+
+    sb_url, sb_key = _get_supabase_config()
+    if sb_url and sb_key:
+        resp = requests.get(
+            f"{sb_url}/rest/v1/{TABLE_NAME}",
+            headers=_supabase_headers(sb_key),
+            params={
+                "user_email": f"eq.{user_email}",
+                "select": "id,nome",
+            },
+            timeout=15,
+        )
+        resp.raise_for_status()
+        for r in resp.json():
+            if excluir_id is not None and str(r.get("id")) == str(excluir_id):
+                continue
+            if str(r.get("nome") or "").strip().lower() == nome_limpo:
+                return True
+        return False
+
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    if excluir_id is not None:
+        cursor.execute(
+            "SELECT id FROM ingredientes_db WHERE user_email = ? AND LOWER(TRIM(nome)) = LOWER(?) AND id != ?",
+            (user_email, nome.strip(), excluir_id),
+        )
+    else:
+        cursor.execute(
+            "SELECT id FROM ingredientes_db WHERE user_email = ? AND LOWER(TRIM(nome)) = LOWER(?)",
+            (user_email, nome.strip()),
+        )
+    existe = cursor.fetchone() is not None
+    conn.close()
+    return existe
+
+
+def _obter_ingrediente_por_id(user_email, item_id):
+    sb_url, sb_key = _get_supabase_config()
+    if sb_url and sb_key:
+        resp = requests.get(
+            f"{sb_url}/rest/v1/{TABLE_NAME}",
+            headers=_supabase_headers(sb_key),
+            params={
+                "id": f"eq.{item_id}",
+                "user_email": f"eq.{user_email}",
+                "select": "id,nome,unidade,quantidade,valor,stock,stock_unidades,alergenios",
+            },
+            timeout=15,
+        )
+        resp.raise_for_status()
+        dados = resp.json()
+        if not dados:
+            return None
+        return _normalizar_linha_ingrediente(dados[0])
+
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute(
+        "SELECT id as original_index, nome, unidade, quantidade, valor, stock, stock_unidades, alergenios FROM ingredientes_db WHERE id = ? AND user_email = ?",
+        (item_id, user_email),
+    )
+    row = cursor.fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
+def _inserir_ingrediente(user_email, nome, unidade, quantidade, valor, stock, stock_unidades, alergenios):
+    payload = {
+        "user_email": user_email,
+        "nome": nome,
+        "unidade": unidade,
+        "quantidade": quantidade,
+        "valor": valor,
+        "stock": stock,
+        "stock_unidades": stock_unidades,
+        "alergenios": alergenios,
+    }
+    sb_url, sb_key = _get_supabase_config()
+    if sb_url and sb_key:
+        resp = requests.post(
+            f"{sb_url}/rest/v1/{TABLE_NAME}",
+            headers=_supabase_headers(sb_key, prefer="return=minimal"),
+            json=payload,
+            timeout=15,
+        )
+        resp.raise_for_status()
+        return
+
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute('''
+        INSERT INTO ingredientes_db (user_email, nome, unidade, quantidade, valor, stock, stock_unidades, alergenios)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    ''', (user_email, nome, unidade, quantidade, valor, stock, stock_unidades, alergenios))
+    conn.commit()
+    conn.close()
+
+
+def _atualizar_ingrediente_campos(user_email, item_id, campos):
+    sb_url, sb_key = _get_supabase_config()
+    if sb_url and sb_key:
+        resp = requests.patch(
+            f"{sb_url}/rest/v1/{TABLE_NAME}",
+            headers=_supabase_headers(sb_key, prefer="return=minimal"),
+            params={
+                "id": f"eq.{item_id}",
+                "user_email": f"eq.{user_email}",
+            },
+            json=campos,
+            timeout=15,
+        )
+        resp.raise_for_status()
+        return
+
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    set_clause = ", ".join(f"{k} = ?" for k in campos.keys())
+    params = list(campos.values()) + [item_id, user_email]
+    cursor.execute(
+        f"UPDATE ingredientes_db SET {set_clause} WHERE id = ? AND user_email = ?",
+        params,
+    )
+    conn.commit()
+    conn.close()
+
+
+def _apagar_ingrediente(user_email, item_id):
+    sb_url, sb_key = _get_supabase_config()
+    if sb_url and sb_key:
+        resp = requests.delete(
+            f"{sb_url}/rest/v1/{TABLE_NAME}",
+            headers=_supabase_headers(sb_key, prefer="return=minimal"),
+            params={
+                "id": f"eq.{item_id}",
+                "user_email": f"eq.{user_email}",
+            },
+            timeout=15,
+        )
+        resp.raise_for_status()
+        return
+
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("DELETE FROM ingredientes_db WHERE id = ? AND user_email = ?", (item_id, user_email))
+    conn.commit()
+    conn.close()
+
+
+def _apagar_todos_ingredientes(user_email):
+    sb_url, sb_key = _get_supabase_config()
+    if sb_url and sb_key:
+        resp = requests.delete(
+            f"{sb_url}/rest/v1/{TABLE_NAME}",
+            headers=_supabase_headers(sb_key, prefer="return=minimal"),
+            params={
+                "user_email": f"eq.{user_email}",
+            },
+            timeout=15,
+        )
+        resp.raise_for_status()
+        return
+
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("DELETE FROM ingredientes_db WHERE user_email = ?", (user_email,))
+    conn.commit()
+    conn.close()
+
 
 HTML_TEMPLATE = """
 <!DOCTYPE html>
@@ -123,7 +357,6 @@ HTML_TEMPLATE = """
         .unit-btn { background: #FFFFFF; border: 1px solid #EEDCCE; color: #4A3B32; width: 22px; height: 22px; border-radius: 4px; cursor: pointer; font-weight: bold; font-size: 12px; display: inline-flex; align-items: center; justify-content: center; transition: background 0.2s; }
         .unit-btn:hover { background: #EEDCCE; color: #2C1E1A; }
 
-        /* Estilos Mobile-First / Responsivo para Telemóveis */
         @media screen and (max-width: 768px) {
             body { padding: 15px; }
             .form-grid { grid-template-columns: 1fr; gap: 15px; }
@@ -450,6 +683,7 @@ HTML_TEMPLATE = """
 </html>
 """
 
+
 @ingredientes_bp.route("/ingredientes")
 def ingredientes():
     user_email = session.get('user_email')
@@ -470,7 +704,7 @@ def ingredientes():
         valor = parse_val(row.get('valor', 0))
         stock_unidades = parse_val(row.get('stock_unidades', 0))
         alergenios = str(row.get('alergenios', ''))
-        
+
         if stock_unidades <= 1:
             qtd_stock_baixo += 1
 
@@ -485,9 +719,9 @@ def ingredientes():
             "stock": stock,
             "stock_unidades": stock_unidades,
             "alergenios": alergenios,
-            "custo_unitario": custo_unitario
+            "custo_unitario": custo_unitario,
         })
-    
+
     ordenar = request.args.get('ordenar')
     if ordenar == 'az':
         lista = sorted(lista, key=lambda x: x['nome'].lower())
@@ -504,8 +738,9 @@ def ingredientes():
         lista=lista,
         qtd_stock_baixo=qtd_stock_baixo,
         erro=erro,
-        sucesso=sucesso
+        sucesso=sucesso,
     )
+
 
 @ingredientes_bp.route("/ingredientes/lista_compras")
 def lista_compras():
@@ -520,22 +755,23 @@ def lista_compras():
         quantidade = parse_val(row.get('quantidade', 1))
         valor = parse_val(row.get('valor', 0))
         stock = stock_unidades * quantidade
-        
+
         if stock_unidades <= 1:
             lista_compras.append({
                 "nome": str(row.get('nome', '')),
                 "unidade": str(row.get('unidade', '')),
                 "stock_unidades": stock_unidades,
                 "stock": stock,
-                "valor": valor
+                "valor": valor,
             })
 
     return render_template_string(
         HTML_TEMPLATE,
         pagina="lista_compras",
         lista_compras=lista_compras,
-        qtd_stock_baixo=len(lista_compras)
+        qtd_stock_baixo=len(lista_compras),
     )
+
 
 @ingredientes_bp.route("/adicionar", methods=["POST"])
 def adicionar():
@@ -551,23 +787,12 @@ def adicionar():
     alergenios = request.form.get("alergenios", "").strip()
     stock = stock_unidades * quantidade
 
-    conn = get_db_connection()
-    cursor = conn.cursor()
-
-    # Verificar se já existe um ingrediente com o mesmo nome (ignorando maiúsculas/minúsculas)
-    cursor.execute("SELECT id FROM ingredientes_db WHERE user_email = ? AND LOWER(TRIM(nome)) = LOWER(?)", (user_email, nome))
-    if cursor.fetchone():
-        conn.close()
+    if _existe_ingrediente_nome(user_email, nome):
         return redirect(url_for("ingredientes_bp.ingredientes", erro=f"O ingrediente '{nome}' já existe na lista! Não é possível repetir."))
 
-    cursor.execute('''
-        INSERT INTO ingredientes_db (user_email, nome, unidade, quantidade, valor, stock, stock_unidades, alergenios)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    ''', (user_email, nome, unidade, quantidade, valor, stock, stock_unidades, alergenios))
-    conn.commit()
-    conn.close()
-
+    _inserir_ingrediente(user_email, nome, unidade, quantidade, valor, stock, stock_unidades, alergenios)
     return redirect(url_for("ingredientes_bp.ingredientes", sucesso=f"Ingrediente '{nome}' adicionado com sucesso!"))
+
 
 @ingredientes_bp.route("/editar/<int:index>")
 def editar(index):
@@ -575,15 +800,11 @@ def editar(index):
     if not user_email:
         return redirect('/')
 
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT id as original_index, nome, unidade, quantidade, valor, stock, stock_unidades, alergenios FROM ingredientes_db WHERE id = ? AND user_email = ?", (index, user_email))
-    row = cursor.fetchone()
-    conn.close()
-
-    if row:
-        return render_template_string(HTML_TEMPLATE, pagina="editar", item=dict(row), index=index)
+    item = _obter_ingrediente_por_id(user_email, index)
+    if item:
+        return render_template_string(HTML_TEMPLATE, pagina="editar", item=item, index=index)
     return redirect(url_for("ingredientes_bp.ingredientes"))
+
 
 @ingredientes_bp.route("/atualizar/<int:index>", methods=["POST"])
 def atualizar(index):
@@ -599,24 +820,24 @@ def atualizar(index):
     alergenios = request.form.get("alergenios", "").strip()
     stock = stock_unidades * quantidade
 
-    conn = get_db_connection()
-    cursor = conn.cursor()
-
-    # Verificar se outro ingrediente já usa este nome
-    cursor.execute("SELECT id FROM ingredientes_db WHERE user_email = ? AND LOWER(TRIM(nome)) = LOWER(?) AND id != ?", (user_email, nome, index))
-    if cursor.fetchone():
-        conn.close()
+    if _existe_ingrediente_nome(user_email, nome, excluir_id=index):
         return redirect(url_for("ingredientes_bp.ingredientes", erro=f"Já existe outro ingrediente com o nome '{nome}'."))
 
-    cursor.execute('''
-        UPDATE ingredientes_db
-        SET nome = ?, unidade = ?, quantidade = ?, valor = ?, stock = ?, stock_unidades = ?, alergenios = ?
-        WHERE id = ? AND user_email = ?
-    ''', (nome, unidade, quantidade, valor, stock, stock_unidades, alergenios, index, user_email))
-    conn.commit()
-    conn.close()
-
+    _atualizar_ingrediente_campos(
+        user_email,
+        index,
+        {
+            "nome": nome,
+            "unidade": unidade,
+            "quantidade": quantidade,
+            "valor": valor,
+            "stock": stock,
+            "stock_unidades": stock_unidades,
+            "alergenios": alergenios,
+        },
+    )
     return redirect(url_for("ingredientes_bp.ingredientes", sucesso=f"Ingrediente '{nome}' atualizado!"))
+
 
 @ingredientes_bp.route("/incrementar_stock/<int:index>", methods=["POST"])
 def incrementar_stock(index):
@@ -624,24 +845,19 @@ def incrementar_stock(index):
     if not user_email:
         return redirect('/')
 
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT quantidade, stock_unidades FROM ingredientes_db WHERE id = ? AND user_email = ?", (index, user_email))
-    row = cursor.fetchone()
+    row = _obter_ingrediente_por_id(user_email, index)
     if row:
         quantidade = parse_val(row['quantidade'])
         novo_stock_unidades = parse_val(row['stock_unidades']) + 1
         novo_stock = novo_stock_unidades * quantidade
-        
-        cursor.execute('''
-            UPDATE ingredientes_db
-            SET stock_unidades = ?, stock = ?
-            WHERE id = ? AND user_email = ?
-        ''', (novo_stock_unidades, novo_stock, index, user_email))
-        conn.commit()
-    conn.close()
+        _atualizar_ingrediente_campos(
+            user_email,
+            index,
+            {"stock_unidades": novo_stock_unidades, "stock": novo_stock},
+        )
 
     return redirect(url_for("ingredientes_bp.ingredientes") + f"#item-{index}")
+
 
 @ingredientes_bp.route("/decrementar_stock/<int:index>", methods=["POST"])
 def decrementar_stock(index):
@@ -649,24 +865,19 @@ def decrementar_stock(index):
     if not user_email:
         return redirect('/')
 
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT quantidade, stock_unidades FROM ingredientes_db WHERE id = ? AND user_email = ?", (index, user_email))
-    row = cursor.fetchone()
+    row = _obter_ingrediente_por_id(user_email, index)
     if row:
         quantidade = parse_val(row['quantidade'])
         novo_stock_unidades = max(0.0, parse_val(row['stock_unidades']) - 1)
         novo_stock = novo_stock_unidades * quantidade
-        
-        cursor.execute('''
-            UPDATE ingredientes_db
-            SET stock_unidades = ?, stock = ?
-            WHERE id = ? AND user_email = ?
-        ''', (novo_stock_unidades, novo_stock, index, user_email))
-        conn.commit()
-    conn.close()
+        _atualizar_ingrediente_campos(
+            user_email,
+            index,
+            {"stock_unidades": novo_stock_unidades, "stock": novo_stock},
+        )
 
     return redirect(url_for("ingredientes_bp.ingredientes") + f"#item-{index}")
+
 
 @ingredientes_bp.route("/atualizar_stock_unidades/<int:index>", methods=["POST"])
 def atualizar_stock_unidades(index):
@@ -677,23 +888,18 @@ def atualizar_stock_unidades(index):
     stock_unidades_raw = request.form.get("stock_unidades", "0")
     stock_unidades = parse_val(stock_unidades_raw)
 
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT quantidade FROM ingredientes_db WHERE id = ? AND user_email = ?", (index, user_email))
-    row = cursor.fetchone()
+    row = _obter_ingrediente_por_id(user_email, index)
     if row:
         quantidade = parse_val(row['quantidade'])
         novo_stock = stock_unidades * quantidade
-        
-        cursor.execute('''
-            UPDATE ingredientes_db
-            SET stock_unidades = ?, stock = ?
-            WHERE id = ? AND user_email = ?
-        ''', (stock_unidades, novo_stock, index, user_email))
-        conn.commit()
-    conn.close()
+        _atualizar_ingrediente_campos(
+            user_email,
+            index,
+            {"stock_unidades": stock_unidades, "stock": novo_stock},
+        )
 
     return redirect(url_for("ingredientes_bp.ingredientes") + f"#item-{index}")
+
 
 @ingredientes_bp.route("/apagar/<int:index>", methods=["POST"])
 def apagar(index):
@@ -701,13 +907,9 @@ def apagar(index):
     if not user_email:
         return redirect('/')
 
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute("DELETE FROM ingredientes_db WHERE id = ? AND user_email = ?", (index, user_email))
-    conn.commit()
-    conn.close()
-
+    _apagar_ingrediente(user_email, index)
     return redirect(url_for("ingredientes_bp.ingredientes"))
+
 
 @ingredientes_bp.route("/apagar_todos", methods=["POST"])
 def apagar_todos():
@@ -715,13 +917,9 @@ def apagar_todos():
     if not user_email:
         return redirect('/')
 
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute("DELETE FROM ingredientes_db WHERE user_email = ?", (user_email,))
-    conn.commit()
-    conn.close()
-
+    _apagar_todos_ingredientes(user_email)
     return redirect(url_for("ingredientes_bp.ingredientes", sucesso="Toda a lista de ingredientes foi apagada com sucesso."))
+
 
 @ingredientes_bp.route("/exportar")
 def exportar_excel():
@@ -736,10 +934,11 @@ def exportar_excel():
         df = pd.DataFrame(dados_brutos)
         if 'original_index' in df.columns:
             df = df.drop(columns=['original_index'])
-            
+
     output_path = get_excel_path(f"ingredientes_{user_email.replace('@', '_').replace('.', '_')}.xlsx")
     df.to_excel(output_path, index=False, sheet_name=SHEET_NAME)
     return send_file(output_path, as_attachment=True)
+
 
 @ingredientes_bp.route("/importar", methods=["POST"])
 def importar_excel():
@@ -761,17 +960,17 @@ def importar_excel():
             else:
                 return redirect(url_for("ingredientes_bp.ingredientes"))
 
-            conn = get_db_connection()
-            cursor = conn.cursor()
-
-            # Obter nomes existentes para evitar duplicados na importação
-            cursor.execute("SELECT LOWER(TRIM(nome)) FROM ingredientes_db WHERE user_email = ?", (user_email,))
-            existentes = {row[0] for row in cursor.fetchall() if row[0]}
+            dados_existentes = carregar_dados_db(user_email)
+            existentes = {
+                str(r.get("nome") or "").strip().lower()
+                for r in dados_existentes
+                if str(r.get("nome") or "").strip()
+            }
 
             for _, row in df.iterrows():
                 row_dict = {str(c).strip().lower(): v for c, v in row.items()}
                 nome = str(row_dict.get("nome", row_dict.get("ingrediente", "Sem Nome"))).strip()
-                
+
                 if nome.lower() in existentes:
                     ignorados += 1
                     continue
@@ -784,14 +983,9 @@ def importar_excel():
                 alergenios = str(row_dict.get("alergenios", row_dict.get("alergénios", ""))).strip()
                 stock = stock_unidades * quantidade
 
-                cursor.execute('''
-                    INSERT INTO ingredientes_db (user_email, nome, unidade, quantidade, valor, stock, stock_unidades, alergenios)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                ''', (user_email, nome, unidade, quantidade, valor, stock, stock_unidades, alergenios))
+                _inserir_ingrediente(user_email, nome, unidade, quantidade, valor, stock, stock_unidades, alergenios)
                 adicionados += 1
 
-            conn.commit()
-            conn.close()
         except Exception as e:
             print("Erro ao importar:", e)
             return redirect(url_for("ingredientes_bp.ingredientes", erro="Erro ao ler o ficheiro importado."))
