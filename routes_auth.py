@@ -5,34 +5,37 @@ import re
 import pandas as pd
 from flask import Blueprint, render_template_string, session, redirect, url_for, request
 from werkzeug.security import generate_password_hash, check_password_hash
-from database import inicializar_bd_aluno
+from sqlalchemy import text
+from database import engine, inicializar_bd_aluno, ler_tabela, guardar_tabela
 
 auth_bp = Blueprint('auth_bp', __name__)
 
-EXCEL_UTILIZADORES = 'utilizadores.xlsx'
+COLUNAS_UTILIZADORES = ['Nome', 'Email', 'Password', 'Tipo', 'Telemovel']
+
 
 def gerar_password_aleatoria():
     minusculas = string.ascii_lowercase
     maiusculas = string.ascii_uppercase
     digitos = string.digits
     especiais = "!@#$%^&*"
-    
+
     pwd = [
         random.choice(minusculas),
         random.choice(maiusculas),
         random.choice(digitos),
         random.choice(especiais)
     ]
-    
+
     todos = minusculas + maiusculas + digitos + especiais
     for _ in range(6):
         pwd.append(random.choice(todos))
-        
+
     random.shuffle(pwd)
     return "".join(pwd)
 
+
 def validar_password_forte(password):
-    if len(password) < 8:
+    if not password or len(password) < 8:
         return "A palavra-passe deve ter pelo menos 8 caracteres."
     if not re.search(r"[A-Z]", password):
         return "A palavra-passe deve conter pelo menos uma letra maiúscula."
@@ -44,59 +47,100 @@ def validar_password_forte(password):
         return "A palavra-passe deve conter pelo menos um caractere especial (ex: !@#$%^&*)."
     return None
 
-def carregar_utilizadores():
-    if not os.path.exists(EXCEL_UTILIZADORES):
-        df = pd.DataFrame([
-            {
-                'Nome': 'Cátia Cardoso', 
-                'Email': 'cadoces023@gmail.com', 
-                'Password': generate_password_hash('1234'), 
-                'Tipo': 'admin',
-                'Telemovel': '351910313162'
-            }
-        ])
-        df.to_excel(EXCEL_UTILIZADORES, index=False)
-    else:
-        df = pd.read_excel(EXCEL_UTILIZADORES)
-        if 'catia@cadoces.com' in df['Email'].values:
-            df.loc[df['Email'] == 'catia@cadoces.com', 'Email'] = 'cadoces023@gmail.com'
-            df.to_excel(EXCEL_UTILIZADORES, index=False)
-        if 'Telemovel' not in df.columns:
-            df['Telemovel'] = ''
-            df.to_excel(EXCEL_UTILIZADORES, index=False)
-    
-    df = pd.read_excel(EXCEL_UTILIZADORES)
-    df['Nome'] = df['Nome'].astype(str)
-    df['Email'] = df['Email'].astype(str)
-    
+
+def _normalizar_df_utilizadores(df):
+    if df is None or df.empty:
+        return pd.DataFrame(columns=COLUNAS_UTILIZADORES)
+    for col in COLUNAS_UTILIZADORES:
+        if col not in df.columns:
+            df[col] = ''
+    df = df.copy()
+    df['Nome'] = df['Nome'].fillna('').astype(str)
+    df['Email'] = df['Email'].fillna('').astype(str)
+    df['Password'] = df['Password'].fillna('').astype(str)
+    df['Tipo'] = df['Tipo'].fillna('aluno').astype(str)
     df['Telemovel'] = df['Telemovel'].fillna('').astype(str)
     df['Telemovel'] = df['Telemovel'].apply(lambda x: x[:-2] if x.endswith('.0') else x)
     df['Telemovel'] = df['Telemovel'].replace('nan', '')
-    
     return df
+
+
+def carregar_utilizadores():
+    inicializar_bd_aluno()
+    try:
+        with engine.connect() as conn:
+            rows = conn.execute(text("SELECT nome, email, password, tipo, telemovel FROM utilizadores ORDER BY id ASC")).mappings().all()
+        if rows:
+            df = pd.DataFrame([{
+                'Nome': r['nome'],
+                'Email': r['email'],
+                'Password': r['password'],
+                'Tipo': r['tipo'],
+                'Telemovel': r['telemovel'] or ''
+            } for r in rows])
+            return _normalizar_df_utilizadores(df)
+    except Exception as e:
+        print(f"Erro ao ler utilizadores do Supabase: {e}")
+
+    df = ler_tabela('utilizadores', COLUNAS_UTILIZADORES)
+    return _normalizar_df_utilizadores(df)
+
+
+def _verificar_password(stored_pass, plain_pass):
+    if not stored_pass or plain_pass is None:
+        return False
+    stored_str = str(stored_pass)
+    try:
+        if check_password_hash(stored_str, plain_pass):
+            return True
+    except ValueError:
+        pass
+    return stored_str == plain_pass
+
+
+def _guardar_password_utilizador(email, nova_password):
+    nova_hash = generate_password_hash(nova_password)
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                text("UPDATE utilizadores SET password = :password WHERE LOWER(TRIM(email)) = LOWER(TRIM(:email))"),
+                {"password": nova_hash, "email": email}
+            )
+    except Exception as e:
+        print(f"Erro ao atualizar password no Supabase: {e}")
+
+    df = ler_tabela('utilizadores', COLUNAS_UTILIZADORES)
+    if not df.empty:
+        mask = df['Email'].astype(str).str.strip().str.lower() == str(email).strip().lower()
+        if mask.any():
+            df.loc[mask, 'Password'] = nova_hash
+            guardar_tabela('utilizadores', df)
+
 
 @auth_bp.route("/login", methods=["GET", "POST"])
 def login():
     erro = None
     if request.method == "POST":
-        email = request.form.get("email")
-        password = request.form.get("password")
-        
+        email = (request.form.get("email") or "").strip().lower()
+        password = request.form.get("password") or ""
+
         df = carregar_utilizadores()
-        utilizador = df[df['Email'] == email]
-        
+        utilizador = df[df['Email'].astype(str).str.strip().str.lower() == email]
+
         if not utilizador.empty:
-            hashed_pw = utilizador.iloc[0]['Password']
-            if check_password_hash(hashed_pw, password):
-                session['user_email'] = email
-                session['user_name'] = utilizador.iloc[0]['Nome']
-                session['user_type'] = utilizador.iloc[0]['Tipo']
-                session['user_telemovel'] = str(utilizador.iloc[0].get('Telemovel', ''))
-                
+            row = utilizador.iloc[0]
+            hashed_pw = str(row['Password'])
+            if _verificar_password(hashed_pw, password):
+                if hashed_pw == password:
+                    _guardar_password_utilizador(row['Email'], password)
+                session['user_email'] = str(row['Email'])
+                session['user_name'] = str(row['Nome'])
+                session['user_type'] = str(row['Tipo'])
+                session['user_telemovel'] = str(row.get('Telemovel', ''))
+
                 inicializar_bd_aluno()
-                
                 return redirect(url_for('index'))
-        
+
         erro = "Email ou palavra-passe incorretos."
 
     return render_template_string("""
@@ -158,38 +202,38 @@ def login():
     </html>
     """, erro=erro)
 
+
 @auth_bp.route("/alterar_password", methods=["GET", "POST"])
 def alterar_password():
     if 'user_email' not in session:
         return redirect(url_for('auth_bp.login'))
-        
+
     mensagem = None
     erro = None
-    
+
     if request.method == "POST":
-        pass_atual = request.form.get("password_atual")
-        nova_pass = request.form.get("nova_password")
-        conf_pass = request.form.get("confirmar_password")
-        
+        pass_atual = request.form.get("password_atual") or ""
+        nova_pass = request.form.get("nova_password") or ""
+        conf_pass = request.form.get("confirmar_password") or ""
+
         df = carregar_utilizadores()
-        email_atual = session['user_email']
-        user_indices = df[df['Email'] == email_atual].index
-        
+        email_atual = str(session['user_email']).strip().lower()
+        user_indices = df[df['Email'].astype(str).str.strip().str.lower() == email_atual].index
+
         if not user_indices.empty:
             idx = user_indices[0]
-            hashed_pw = df.loc[idx, 'Password']
-            
+            hashed_pw = str(df.loc[idx, 'Password'])
+
             erro_forte = validar_password_forte(nova_pass)
-            
-            if not check_password_hash(hashed_pw, pass_atual):
+
+            if not _verificar_password(hashed_pw, pass_atual):
                 erro = "A palavra-passe atual está incorreta."
             elif erro_forte:
                 erro = erro_forte
             elif nova_pass != conf_pass:
                 erro = "A nova palavra-passe e a confirmação não coincidem."
             else:
-                df.loc[idx, 'Password'] = generate_password_hash(nova_pass)
-                df.to_excel(EXCEL_UTILIZADORES, index=False)
+                _guardar_password_utilizador(df.loc[idx, 'Email'], nova_pass)
                 mensagem = "Palavra-passe alterada com sucesso!"
         else:
             erro = "Utilizador não encontrado."
@@ -283,40 +327,46 @@ def alterar_password():
     </html>
     """, msg_html=msg_html, err_html=err_html)
 
+
 @auth_bp.route("/logout")
 def logout():
     session.clear()
     return redirect(url_for('auth_bp.login'))
 
+
 @auth_bp.route("/admin/alunos", methods=["GET", "POST"])
 def gerir_alunos():
     if session.get('user_type') != 'admin':
         return "Acesso não autorizado.", 403
-        
+
     df = carregar_utilizadores()
     mensagem = None
-    
+
     if request.method == "POST":
-        nome = request.form.get("nome")
-        email = request.form.get("email")
-        telemovel = request.form.get("telemovel", "").strip()
-        
-        if not df[df['Email'] == email].empty:
+        nome = (request.form.get("nome") or "").strip()
+        email = (request.form.get("email") or "").strip().lower()
+        telemovel = (request.form.get("telemovel") or "").strip()
+
+        if not df[df['Email'].astype(str).str.strip().str.lower() == email].empty:
             mensagem = "⚠️ Já existe um utilizador com este email!"
         else:
             password_temporaria = gerar_password_aleatoria()
-            
-            novo_aluno = {
-                'Nome': nome,
-                'Email': email,
-                'Password': generate_password_hash(password_temporaria),
-                'Tipo': 'aluno',
-                'Telemovel': telemovel
-            }
-            df = pd.concat([df, pd.DataFrame([novo_aluno])], ignore_index=True)
-            df.to_excel(EXCEL_UTILIZADORES, index=False)
-            
-            mensagem = f"✅ Aluno adicionado com sucesso! Palavra-passe temporária gerada: <strong>{password_temporaria}</strong> (Guarde esta palavra-passe para partilhar com o aluno)."
+            try:
+                with engine.begin() as conn:
+                    conn.execute(text("""
+                        INSERT INTO utilizadores (nome, email, password, tipo, telemovel)
+                        VALUES (:nome, :email, :password, :tipo, :telemovel)
+                    """), {
+                        "nome": nome,
+                        "email": email,
+                        "password": generate_password_hash(password_temporaria),
+                        "tipo": "aluno",
+                        "telemovel": telemovel
+                    })
+                df = carregar_utilizadores()
+                mensagem = f"✅ Aluno adicionado com sucesso! Palavra-passe temporária gerada: <strong>{password_temporaria}</strong> (Guarde esta palavra-passe para partilhar com o aluno)."
+            except Exception as e:
+                mensagem = f"⚠️ Erro ao registar aluno: {e}"
 
     linhas_alunos = ""
     for idx, row in df.iterrows():
@@ -325,9 +375,9 @@ def gerir_alunos():
         tel_val = str(row.get('Telemovel', ''))
         if tel_val == 'nan' or not tel_val:
             tel_val = ''
-            
+
         tipo_perfil = str(row.get('Tipo', 'aluno'))
-        
+
         linhas_alunos += f"""
         <tr>
             <td data-label="Nome">{row.get('Nome')}</td>
@@ -384,7 +434,7 @@ def gerir_alunos():
     <body>
         <div class="container">
             <a href="/" class="back-link">← Voltar ao Painel Principal</a>
-            
+
             <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; flex-wrap: wrap; gap: 10px;">
                 <h1>Gestão de Alunos e Acessos</h1>
                 <div>
@@ -481,28 +531,52 @@ def gerir_alunos():
     </html>
     """, msg_html=msg_html, linhas_alunos=linhas_alunos)
 
+
 @auth_bp.route("/admin/alunos/editar/<int:id_idx>", methods=["POST"])
 def editar_aluno(id_idx):
     if session.get('user_type') != 'admin':
         return "Acesso não autorizado.", 403
-        
+
     df = carregar_utilizadores()
     if id_idx in df.index and str(df.loc[id_idx, 'Tipo']) != 'admin':
-        df.loc[id_idx, 'Nome'] = str(request.form.get("nome"))
-        df.loc[id_idx, 'Email'] = str(request.form.get("email"))
-        df.loc[id_idx, 'Telemovel'] = str(request.form.get("telemovel", "")).strip()
-        df.to_excel(EXCEL_UTILIZADORES, index=False)
-        
+        email_antigo = str(df.loc[id_idx, 'Email'])
+        novo_nome = str(request.form.get("nome") or "").strip()
+        novo_email = str(request.form.get("email") or "").strip().lower()
+        novo_tel = str(request.form.get("telemovel") or "").strip()
+
+        try:
+            with engine.begin() as conn:
+                conn.execute(text("""
+                    UPDATE utilizadores
+                    SET nome = :nome, email = :novo_email, telemovel = :telemovel
+                    WHERE LOWER(TRIM(email)) = LOWER(TRIM(:email_antigo)) AND tipo != 'admin'
+                """), {
+                    "nome": novo_nome,
+                    "novo_email": novo_email,
+                    "telemovel": novo_tel,
+                    "email_antigo": email_antigo
+                })
+        except Exception as e:
+            print(f"Erro ao editar aluno no Supabase: {e}")
+
     return redirect(url_for('auth_bp.gerir_alunos'))
+
 
 @auth_bp.route("/admin/alunos/apagar/<int:id_idx>")
 def apagar_aluno(id_idx):
     if session.get('user_type') != 'admin':
         return "Acesso não autorizado.", 403
-        
+
     df = carregar_utilizadores()
     if id_idx in df.index and str(df.loc[id_idx, 'Tipo']) != 'admin':
-        df = df.drop(id_idx)
-        df.to_excel(EXCEL_UTILIZADORES, index=False)
-        
+        email_alvo = str(df.loc[id_idx, 'Email'])
+        try:
+            with engine.begin() as conn:
+                conn.execute(
+                    text("DELETE FROM utilizadores WHERE LOWER(TRIM(email)) = LOWER(TRIM(:email)) AND tipo != 'admin'"),
+                    {"email": email_alvo}
+                )
+        except Exception as e:
+            print(f"Erro ao apagar aluno no Supabase: {e}")
+
     return redirect(url_for('auth_bp.gerir_alunos'))

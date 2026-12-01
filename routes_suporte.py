@@ -5,22 +5,166 @@ from datetime import datetime
 import smtplib
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
+import requests
 
 suporte_bp = Blueprint('suporte_bp', __name__)
 
 EXCEL_SUPORTE_GLOBAL = 'suporte_global.xlsx'
+TABELA_SUPORTE_SB = 'suporte_global'
+COLUNAS_SUPORTE = ['ID', 'Data', 'UserEmail', 'UserName', 'Area', 'Descricao', 'Estado']
 
-MEU_EMAIL = "o_tue_email@gmail.com"        
-PASSWORD_EMAIL = "abcd efgh ijkl mnop"    
+MEU_EMAIL = "o_tue_email@gmail.com"
+PASSWORD_EMAIL = "abcd efgh ijkl mnop"
 
-def carregar_suporte_global():
+
+def _sb_config():
+    url = (os.environ.get('SUPABASE_URL') or session.get('supabase_url') or '').strip().rstrip('/')
+    key = (
+        os.environ.get('SUPABASE_SERVICE_ROLE_KEY')
+        or os.environ.get('SUPABASE_SERVICE_KEY')
+        or os.environ.get('SUPABASE_KEY')
+        or os.environ.get('SUPABASE_ANON_KEY')
+        or session.get('supabase_key')
+        or ''
+    ).strip()
+    if not url or not key:
+        return None, None
+    return url, key
+
+
+def _sb_headers(key, prefer=None):
+    headers = {
+        'apikey': key,
+        'Authorization': f'Bearer {key}',
+        'Content-Type': 'application/json',
+    }
+    if prefer:
+        headers['Prefer'] = prefer
+    return headers
+
+
+def _normalizar_df_suporte(dados):
+    if not dados:
+        return pd.DataFrame(columns=COLUNAS_SUPORTE)
+    df = pd.DataFrame(dados)
+    if 'ID' not in df.columns and 'id' in df.columns:
+        df['ID'] = df['id']
+    for col in COLUNAS_SUPORTE:
+        if col not in df.columns:
+            df[col] = ''
+    return df
+
+
+def _sb_listar_suporte(user_email=None, is_admin=False):
+    url, key = _sb_config()
+    if not url:
+        return None
+    try:
+        params = {'select': '*', 'order': 'ID.asc'}
+        if not is_admin and user_email:
+            params['UserEmail'] = f'eq.{user_email}'
+        resp = requests.get(
+            f"{url}/rest/v1/{TABELA_SUPORTE_SB}",
+            headers=_sb_headers(key),
+            params=params,
+            timeout=10,
+        )
+        if resp.status_code == 200:
+            return _normalizar_df_suporte(resp.json() or [])
+        print(f"[Supabase suporte SELECT erro] ({resp.status_code}): {resp.text}")
+    except Exception as e:
+        print(f"[Supabase suporte SELECT exceção]: {e}")
+    return None
+
+
+def _sb_inserir_suporte(registo):
+    url, key = _sb_config()
+    if not url:
+        return False
+    try:
+        payload = dict(registo)
+        resp = requests.post(
+            f"{url}/rest/v1/{TABELA_SUPORTE_SB}",
+            headers=_sb_headers(key, prefer='return=minimal'),
+            json=payload,
+            timeout=10,
+        )
+        if resp.status_code not in (200, 201, 204):
+            print(f"[Supabase suporte INSERT erro] ({resp.status_code}): {resp.text}")
+            return False
+        return True
+    except Exception as e:
+        print(f"[Supabase suporte INSERT exceção]: {e}")
+        return False
+
+
+def _sb_atualizar_estado_suporte(id_pedido, novo_estado):
+    url, key = _sb_config()
+    if not url:
+        return False
+    try:
+        resp = requests.patch(
+            f"{url}/rest/v1/{TABELA_SUPORTE_SB}",
+            headers=_sb_headers(key, prefer='return=minimal'),
+            params={'ID': f'eq.{id_pedido}'},
+            json={'Estado': novo_estado},
+            timeout=10,
+        )
+        if resp.status_code not in (200, 204):
+            print(f"[Supabase suporte PATCH erro] ({resp.status_code}): {resp.text}")
+            return False
+        return True
+    except Exception as e:
+        print(f"[Supabase suporte PATCH exceção]: {e}")
+        return False
+
+
+def _sb_apagar_suporte(id_pedido, user_email=None, is_admin=False):
+    url, key = _sb_config()
+    if not url:
+        return False
+    try:
+        params = {'ID': f'eq.{id_pedido}'}
+        if not is_admin and user_email:
+            params['UserEmail'] = f'eq.{user_email}'
+        resp = requests.delete(
+            f"{url}/rest/v1/{TABELA_SUPORTE_SB}",
+            headers=_sb_headers(key, prefer='return=minimal'),
+            params=params,
+            timeout=10,
+        )
+        if resp.status_code not in (200, 204):
+            print(f"[Supabase suporte DELETE erro] ({resp.status_code}): {resp.text}")
+            return False
+        return True
+    except Exception as e:
+        print(f"[Supabase suporte DELETE exceção]: {e}")
+        return False
+
+
+def carregar_suporte_global(user_email=None, is_admin=False):
+    df_sb = _sb_listar_suporte(user_email=user_email, is_admin=is_admin)
+    if df_sb is not None:
+        return df_sb
+
     if not os.path.exists(EXCEL_SUPORTE_GLOBAL):
-        df = pd.DataFrame(columns=['ID', 'Data', 'UserEmail', 'UserName', 'Area', 'Descricao', 'Estado'])
+        df = pd.DataFrame(columns=COLUNAS_SUPORTE)
         df.to_excel(EXCEL_SUPORTE_GLOBAL, index=False)
     return pd.read_excel(EXCEL_SUPORTE_GLOBAL)
 
+
 def guardar_suporte_global(df):
     df.to_excel(EXCEL_SUPORTE_GLOBAL, index=False)
+
+
+def _proximo_id_suporte(user_email, is_admin):
+    df_todos = carregar_suporte_global(user_email=user_email, is_admin=True)
+    if not df_todos.empty and 'ID' in df_todos.columns:
+        ids_num = pd.to_numeric(df_todos['ID'], errors='coerce').dropna()
+        if not ids_num.empty:
+            return int(ids_num.max()) + 1
+    return 1
+
 
 def enviar_email_notificacao(area, descricao, data_str, autor):
     if "o_tue_email@gmail.com" in MEU_EMAIL:
@@ -30,21 +174,21 @@ def enviar_email_notificacao(area, descricao, data_str, autor):
         msg['From'] = MEU_EMAIL
         msg['To'] = MEU_EMAIL
         msg['Subject'] = f"⚙️ Novo Pedido de Suporte - CáDoces ({area})"
-        
+
         corpo = f"""
         Novo pedido de suporte submetido na aplicação:
-        
+
         - Aluno/Utilizador: {autor}
         - Data/Hora: {data_str}
         - Área: {area}
         - Descrição:
         {descricao}
-        
+
         ---
         App CáDoces - Sistema Local
         """
         msg.attach(MIMEText(corpo, 'plain', 'utf-8'))
-        
+
         servidor = smtplib.SMTP('smtp.gmail.com', 587)
         servidor.starttls()
         servidor.login(MEU_EMAIL, PASSWORD_EMAIL)
@@ -52,6 +196,7 @@ def enviar_email_notificacao(area, descricao, data_str, autor):
         servidor.quit()
     except Exception as e:
         print(f"Erro ao enviar email: {e}")
+
 
 @suporte_bp.route("/suporte", methods=["GET", "POST"])
 def gerir_suporte():
@@ -63,9 +208,9 @@ def gerir_suporte():
     user_name = session.get('user_name', 'Utilizador')
     is_admin = (user_email == 'cadoces023@gmail.com' or user_type == 'admin')
 
-    df = carregar_suporte_global()
-
-    df_utilizador = df if is_admin else (df[df['UserEmail'] == user_email] if not df.empty else pd.DataFrame())
+    df_utilizador = carregar_suporte_global(user_email=user_email, is_admin=is_admin)
+    if not is_admin and not df_utilizador.empty and 'UserEmail' in df_utilizador.columns:
+        df_utilizador = df_utilizador[df_utilizador['UserEmail'] == user_email]
 
     linhas_pedidos = ""
     if not df_utilizador.empty:
@@ -76,7 +221,7 @@ def gerir_suporte():
             area = str(row.get('Area', ''))
             descricao = str(row.get('Descricao', ''))
             estado = str(row.get('Estado', 'Pendente'))
-            
+
             if estado == 'Resolvido':
                 cor_estado_bg = '#e8f5e9'
                 cor_estado_txt = '#2e7d32'
@@ -115,7 +260,7 @@ def gerir_suporte():
                 </div>
             </div>
             """
-            
+
     if not linhas_pedidos:
         linhas_pedidos = '<div style="color: #888; font-size: 14px; padding: 5px 0;">Ainda não existem pedidos de suporte registados.</div>'
 
@@ -182,7 +327,6 @@ def gerir_suporte():
             .session-bar {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 15px; background: #fffdf9; border: 2px solid #f3e5d0; padding: 12px 20px; border-radius: 10px; flex-wrap: wrap; gap: 10px; }}
             .support-ticket {{ background: #fff; border: 1px solid #f3e5d0; border-radius: 10px; padding: 18px; margin-bottom: 12px; display: flex; justify-content: space-between; align-items: flex-start; }}
 
-            /* Estilos Mobile-First / Responsivo para Telemóveis */
             @media screen and (max-width: 768px) {{
                 body {{ padding: 15px; }}
                 .card-box {{ padding: 20px; }}
@@ -194,7 +338,7 @@ def gerir_suporte():
     <body>
         <div class="container">
             {topo_html}
-            
+
             <div class="top-header">
                 <h1>Suporte</h1>
                 <p>{subtitulo_topo}</p>
@@ -213,6 +357,7 @@ def gerir_suporte():
     </html>
     """)
 
+
 @suporte_bp.route("/suporte/enviar", methods=["POST"])
 def enviar_suporte():
     user_email = session.get('user_email')
@@ -223,10 +368,11 @@ def enviar_suporte():
     descricao = request.form.get("descricao")
     data_atual = datetime.now().strftime("%d/%m/%Y %H:%M")
     user_name = session.get('user_name', 'Utilizador')
-    
-    df = carregar_suporte_global()
-    novo_id = int(df['ID'].max()) + 1 if not df.empty and 'ID' in df.columns and not df['ID'].dropna().empty else 1
-    
+    user_type = session.get('user_type', 'aluno')
+    is_admin = (user_email == 'cadoces023@gmail.com' or user_type == 'admin')
+
+    novo_id = _proximo_id_suporte(user_email, is_admin)
+
     nova_linha = {
         'ID': novo_id,
         'Data': data_atual,
@@ -236,13 +382,16 @@ def enviar_suporte():
         'Descricao': descricao,
         'Estado': 'Pendente'
     }
-    
-    df = pd.concat([df, pd.DataFrame([nova_linha])], ignore_index=True)
-    guardar_suporte_global(df)
-    
+
+    if not _sb_inserir_suporte(nova_linha):
+        df = carregar_suporte_global(user_email=user_email, is_admin=True)
+        df = pd.concat([df, pd.DataFrame([nova_linha])], ignore_index=True)
+        guardar_suporte_global(df)
+
     enviar_email_notificacao(area, descricao, data_atual, f"{user_name} ({user_email})")
-    
+
     return redirect(url_for('suporte_bp.gerir_suporte'))
+
 
 @suporte_bp.route("/suporte/estado/<int:id_pedido>/<novo_estado>")
 def alterar_estado_suporte(id_pedido, novo_estado):
@@ -250,14 +399,16 @@ def alterar_estado_suporte(id_pedido, novo_estado):
     if not user_email or (user_email != 'cadoces023@gmail.com' and session.get('user_type') != 'admin'):
         return redirect('/')
 
-    df = carregar_suporte_global()
-    if not df.empty and 'ID' in df.columns:
-        idx = df[df['ID'] == id_pedido].index
-        if not idx.empty:
-            df.loc[idx, 'Estado'] = novo_estado
-            guardar_suporte_global(df)
-            
+    if not _sb_atualizar_estado_suporte(id_pedido, novo_estado):
+        df = carregar_suporte_global(user_email=user_email, is_admin=True)
+        if not df.empty and 'ID' in df.columns:
+            idx = df[df['ID'] == id_pedido].index
+            if not idx.empty:
+                df.loc[idx, 'Estado'] = novo_estado
+                guardar_suporte_global(df)
+
     return redirect(url_for('suporte_bp.gerir_suporte'))
+
 
 @suporte_bp.route("/suporte/apagar/<int:id_pedido>")
 def apagar_suporte(id_pedido):
@@ -266,13 +417,14 @@ def apagar_suporte(id_pedido):
         return redirect('/')
 
     is_admin = (user_email == 'cadoces023@gmail.com' or session.get('user_type') == 'admin')
-    
-    df = carregar_suporte_global()
-    if not df.empty and 'ID' in df.columns:
-        if is_admin:
-            df = df[df['ID'] != id_pedido]
-        else:
-            df = df[(df['ID'] != id_pedido) | (df['UserEmail'] != user_email)]
-        guardar_suporte_global(df)
-        
+
+    if not _sb_apagar_suporte(id_pedido, user_email=user_email, is_admin=is_admin):
+        df = carregar_suporte_global(user_email=user_email, is_admin=True)
+        if not df.empty and 'ID' in df.columns:
+            if is_admin:
+                df = df[df['ID'] != id_pedido]
+            else:
+                df = df[(df['ID'] != id_pedido) | (df['UserEmail'] != user_email)]
+            guardar_suporte_global(df)
+
     return redirect(url_for('suporte_bp.gerir_suporte'))

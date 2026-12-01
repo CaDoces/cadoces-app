@@ -3,10 +3,10 @@ import datetime
 import random
 import string
 import re
+from functools import wraps
 
 import pandas as pd
 from flask import Flask, render_template_string, session, redirect, url_for, request
-from flask_httpauth import HTTPBasicAuth
 from werkzeug.security import generate_password_hash, check_password_hash
 from sqlalchemy import text
 
@@ -26,61 +26,95 @@ from database import engine, inicializar_bd_aluno
 app = Flask(__name__)
 app.secret_key = os.environ.get('SECRET_KEY', 'cadoces_segredo_super_importante')
 
-# --- CONFIGURAÇÃO DA AUTENTICAÇÃO HTTP BASIC AUTH ---
-auth = HTTPBasicAuth()
-
-ADMIN_USER = os.environ.get('APP_USERNAME', 'cadoces')
-ADMIN_PASS = os.environ.get('APP_PASSWORD', 'cadoces2026')
-
-@auth.verify_password
-def verify_password(username, password):
-    if username == ADMIN_USER and password == ADMIN_PASS:
-        return username
-    return None
-
 # Executar a inicialização centralizada no Supabase no arranque da aplicação
 with app.app_context():
     inicializar_bd_aluno()
 
+
+# --- DECORADORES DE AUTENTICAÇÃO ---
+
+def login_obrigatorio(f):
+    @wraps(f)
+    def decorated_function(*args, **kwargs):
+        if 'user_email' not in session:
+            return redirect(url_for('login'))
+        return f(*args, **kwargs)
+    return decorated_function
+
+
+def admin_obrigatorio(f):
+    @wraps(f)
+    def decorated_function(*args, **kwargs):
+        if 'user_email' not in session:
+            return redirect(url_for('login'))
+        if session.get('user_type') != 'admin':
+            return "Acesso não autorizado.", 403
+        return f(*args, **kwargs)
+    return decorated_function
+
+
+# --- FUNÇÕES AUXILIARES DE UTILIZADORES E SEGURANÇA ---
+
 def obter_utilizador_por_email(email):
     try:
         with engine.connect() as conn:
-            result = conn.execute(text("SELECT * FROM utilizadores WHERE email = :email"), {"email": email}).mappings().first()
+            result = conn.execute(
+                text("SELECT * FROM utilizadores WHERE email = :email"),
+                {"email": email}
+            ).mappings().first()
             return dict(result) if result else None
     except Exception as e:
         print(f"Erro ao obter utilizador: {e}")
         return None
 
+
 def atualizar_password_bd(email, nova_password_hash):
     try:
         with engine.begin() as conn:
-            conn.execute(text("UPDATE utilizadores SET password = :password WHERE email = :email"), 
-                         {"password": nova_password_hash, "email": email})
+            conn.execute(
+                text("UPDATE utilizadores SET password = :password WHERE email = :email"),
+                {"password": nova_password_hash, "email": email}
+            )
     except Exception as e:
         print(f"Erro ao atualizar password: {e}")
+
+
+def verificar_password_utilizador(stored_pass, plain_pass):
+    """Verifica password com hash e mantém compatibilidade com passwords antigas em texto simples."""
+    if not stored_pass:
+        return False
+    stored_str = str(stored_pass)
+    try:
+        if check_password_hash(stored_str, plain_pass):
+            return True
+    except ValueError:
+        pass
+    return stored_str == plain_pass
+
 
 def gerar_password_aleatoria():
     minusculas = string.ascii_lowercase
     maiusculas = string.ascii_uppercase
     digitos = string.digits
     especiais = "!@#$%^&*"
-    
+
     pwd = [
         random.choice(minusculas),
         random.choice(maiusculas),
         random.choice(digitos),
         random.choice(especiais)
     ]
-    
+
     todos = minusculas + maiusculas + digitos + especiais
     for _ in range(6):
         pwd.append(random.choice(todos))
-        
+
     random.shuffle(pwd)
     return "".join(pwd)
 
+
 def validar_password_forte(password):
-    if len(password) < 8:
+    if not password or len(password) < 8:
         return "A palavra-passe deve ter pelo menos 8 caracteres."
     if not re.search(r"[A-Z]", password):
         return "A palavra-passe deve conter pelo menos uma letra maiúscula."
@@ -91,6 +125,7 @@ def validar_password_forte(password):
     if not re.search(r"[!@#$%^&*(),.?\":{}|<>]", password):
         return "A palavra-passe deve conter pelo menos um caractere especial."
     return None
+
 
 # Registo de todos os Blueprints
 app.register_blueprint(receitas_bp)
@@ -104,11 +139,15 @@ app.register_blueprint(suporte_bp)
 app.register_blueprint(financeira_bp)
 app.register_blueprint(portfolio_bp)
 
+
 @app.before_request
 def verificar_autenticacao():
     rotas_livres = ['login', 'recuperar_password', 'static']
     if request.endpoint not in rotas_livres and 'user_email' not in session:
         return redirect(url_for('login'))
+
+
+# --- ROTAS DE AUTENTICAÇÃO ---
 
 @app.route("/login", methods=["GET", "POST"])
 def login():
@@ -116,9 +155,9 @@ def login():
     if request.method == "POST":
         email = request.form.get("email", "").strip().lower()
         password = request.form.get("password", "").strip()
-        
+
         utilizador = obter_utilizador_por_email(email)
-        
+
         if not utilizador and email == "cadoces023@gmail.com":
             try:
                 senha_hash = generate_password_hash("1234")
@@ -148,24 +187,24 @@ def login():
 
         if utilizador:
             stored_pass = str(utilizador['password'])
-            
             login_valido = False
-            if check_password_hash(stored_pass, password):
+
+            if verificar_password_utilizador(stored_pass, password):
                 login_valido = True
-            elif stored_pass == password:
-                login_valido = True
+                # Se a password na BD ainda estiver em texto simples, atualiza automaticamente para hash
+                if stored_pass == password:
+                    atualizar_password_bd(email, generate_password_hash(password))
             elif email == "cadoces023@gmail.com" and password == "1234":
                 atualizar_password_bd(email, generate_password_hash("1234"))
                 login_valido = True
-            
+
             if login_valido:
                 session['user_email'] = utilizador['email']
                 session['user_name'] = utilizador['nome']
                 session['user_type'] = utilizador['tipo']
                 session['user_telemovel'] = str(utilizador['telemovel'] or '')
-                
                 return redirect(url_for('index'))
-        
+
         erro = "Email ou palavra-passe incorretos."
 
     return render_template_string("""
@@ -230,26 +269,29 @@ def login():
     </html>
     """, erro=erro)
 
+
 @app.route("/recuperar_password", methods=["GET", "POST"])
 def recuperar_password():
     mensagem = None
     erro = None
-    
+
     if request.method == "POST":
         email = request.form.get("email", "").strip().lower()
         utilizador = obter_utilizador_por_email(email)
-        
+
         if utilizador:
             nova_pass_temp = gerar_password_aleatoria()
             atualizar_password_bd(email, generate_password_hash(nova_pass_temp))
-            
+
             try:
                 with engine.begin() as conn:
-                    conn.execute(text("INSERT INTO pedidos_recuperacao (email, pass_temporaria) VALUES (:email, :pass)"),
-                                 {"email": email, "pass": nova_pass_temp})
+                    conn.execute(
+                        text("INSERT INTO pedidos_recuperacao (email, pass_temporaria) VALUES (:email, :pass)"),
+                        {"email": email, "pass": nova_pass_temp}
+                    )
             except Exception as e:
                 print(f"Erro ao registar pedido de recuperação: {e}")
-            
+
             mensagem = "O pedido de reposição foi enviado com sucesso para a administração da CáDoces."
         else:
             erro = "Email não encontrado na base de dados de utilizadores."
@@ -281,11 +323,11 @@ def recuperar_password():
         <div class="card-box">
             <h2>Repor Palavra-passe 🔑</h2>
             <p class="sub">Introduza o email associado à sua conta para submeter um pedido de recuperação interno à administração.</p>
-            
+
             {% if mensagem %}
                 <div class="msg">{{ mensagem }}</div>
             {% endif %}
-            
+
             {% if erro %}
                 <div class="error">{{ erro }}</div>
             {% endif %}
@@ -297,34 +339,40 @@ def recuperar_password():
                 </div>
                 <button type="submit" class="btn">Submeter Pedido à Administração</button>
             </form>
-            
+
             <a href="/login" class="back-link">← Voltar ao Login</a>
         </div>
     </body>
     </html>
     """, mensagem=mensagem, erro=erro)
 
+
 @app.route("/admin/pedidos_recuperacao")
-@auth.login_required
+@admin_obrigatorio
 def listar_pedidos_recuperacao():
-    if session.get('user_type') != 'admin':
-        return "Acesso não autorizado.", 403
-        
     try:
         with engine.connect() as conn:
             pedidos = conn.execute(text("SELECT * FROM pedidos_recuperacao ORDER BY data_pedido DESC")).mappings().all()
     except Exception:
         pedidos = []
-    
+
     linhas = ""
     for p in pedidos:
         pid_str = str(p['id'])
         email_str = str(p['email'])
         pass_str = str(p['pass_temporaria'])
         data_str = str(p['data_pedido'])
-        
-        linhas = linhas + "<tr><td>" + pid_str + "</td><td><strong>" + email_str + "</strong></td><td><code style=\"background: #f9f0e6; color: #b85d19; padding: 4px 8px; border-radius: 4px; font-size: 15px; font-weight: bold;\">" + pass_str + "</code></td><td>" + data_str + "</td><td><a href=\"/admin/pedidos_recuperacao/apagar/" + pid_str + "\" style=\"color: #c62828; text-decoration: none; font-weight: bold;\">🗑️ Marcar como Resolvido</a></td></tr>"
-        
+
+        linhas += (
+            f"<tr>"
+            f"<td>{pid_str}</td>"
+            f"<td><strong>{email_str}</strong></td>"
+            f"<td><code style='background: #f9f0e6; color: #b85d19; padding: 4px 8px; border-radius: 4px; font-size: 15px; font-weight: bold;'>{pass_str}</code></td>"
+            f"<td>{data_str}</td>"
+            f"<td><a href='/admin/pedidos_recuperacao/apagar/{pid_str}' style='color: #c62828; text-decoration: none; font-weight: bold;'>🗑️ Marcar como Resolvido</a></td>"
+            f"</tr>"
+        )
+
     return render_template_string("""
     <!DOCTYPE html>
     <html lang="pt">
@@ -370,41 +418,37 @@ def listar_pedidos_recuperacao():
     </html>
     """, linhas=linhas)
 
+
 @app.route("/admin/pedidos_recuperacao/apagar/<int:pid>")
-@auth.login_required
+@admin_obrigatorio
 def apagar_pedido_recuperacao(pid):
-    if session.get('user_type') != 'admin':
-        return "Acesso não autorizado.", 403
-        
     try:
         with engine.begin() as conn:
             conn.execute(text("DELETE FROM pedidos_recuperacao WHERE id = :pid"), {"pid": pid})
     except Exception as e:
         print(f"Erro ao apagar pedido: {e}")
-        
+
     return redirect(url_for('listar_pedidos_recuperacao'))
 
+
 @app.route("/alterar_password", methods=["GET", "POST"])
-@auth.login_required
+@login_obrigatorio
 def alterar_password():
-    if 'user_email' not in session:
-        return redirect(url_for('login'))
-        
     mensagem = None
     erro = None
-    
+
     if request.method == "POST":
-        pass_atual = request.form.get("password_atual")
-        nova_pass = request.form.get("nova_password")
-        conf_pass = request.form.get("confirmar_password")
-        
+        pass_atual = request.form.get("password_atual", "")
+        nova_pass = request.form.get("nova_password", "")
+        conf_pass = request.form.get("confirmar_password", "")
+
         email_atual = session['user_email']
         utilizador = obter_utilizador_por_email(email_atual)
-        
+
         if utilizador:
             erro_forte = validar_password_forte(nova_pass)
-            
-            if not check_password_hash(utilizador['password'], pass_atual):
+
+            if not verificar_password_utilizador(utilizador['password'], pass_atual):
                 erro = "A palavra-passe atual está incorreta."
             elif erro_forte:
                 erro = erro_forte
@@ -416,8 +460,8 @@ def alterar_password():
         else:
             erro = "Utilizador não encontrado."
 
-    msg_html = '<div class="msg" style="background:#e8f5e9; color:#2e7d32; padding:12px; border-radius:8px; margin-bottom:20px; font-weight:bold;">' + str(mensagem) + '</div>' if mensagem else ''
-    err_html = '<div class="error" style="color:#c62828; font-size:13px; text-align:center; margin-bottom:15px; background:#ffebee; padding:8px; border-radius:6px;">' + str(erro) + '</div>' if erro else ''
+    msg_html = f'<div class="msg" style="background:#e8f5e9; color:#2e7d32; padding:12px; border-radius:8px; margin-bottom:20px; font-weight:bold;">{mensagem}</div>' if mensagem else ''
+    err_html = f'<div class="error" style="color:#c62828; font-size:13px; text-align:center; margin-bottom:15px; background:#ffebee; padding:8px; border-radius:6px;">{erro}</div>' if erro else ''
 
     return render_template_string("""
     <!DOCTYPE html>
@@ -505,24 +549,25 @@ def alterar_password():
     </html>
     """, msg_html=msg_html, err_html=err_html)
 
+
 @app.route("/logout")
 def logout():
     session.clear()
     return redirect(url_for('login'))
 
+
+# --- GESTÃO DE ALUNOS (ADMIN) ---
+
 @app.route("/admin/alunos", methods=["GET", "POST"])
-@auth.login_required
+@admin_obrigatorio
 def gerir_alunos():
-    if session.get('user_type') != 'admin':
-        return "Acesso não autorizado.", 403
-        
     mensagem = None
-    
+
     if request.method == "POST":
         nome = request.form.get("nome", "").strip()
         email = request.form.get("email", "").strip().lower()
         telemovel = request.form.get("telemovel", "").strip()
-        
+
         utilizador_existente = obter_utilizador_por_email(email)
         if utilizador_existente:
             mensagem = "⚠️ Já existe um utilizador com este email!"
@@ -540,27 +585,27 @@ def gerir_alunos():
                         "tipo": "aluno",
                         "telemovel": telemovel
                     })
-                mensagem = "✅ Aluno registado com sucesso! Palavra-passe temporária gerada: <strong>" + password_temporaria + "</strong>"
+                mensagem = f"✅ Aluno registado com sucesso! Palavra-passe temporária gerada: <strong>{password_temporaria}</strong>"
             except Exception as e:
-                mensagem = "⚠️ Erro ao registar aluno: " + str(e)
+                mensagem = f"⚠️ Erro ao registar aluno: {e}"
 
     try:
         with engine.connect() as conn:
-            alunos = conn.execute(text("SELECT * FROM utilizadores")).mappings().all()
+            alunos = conn.execute(text("SELECT * FROM utilizadores ORDER BY id ASC")).mappings().all()
     except Exception:
         alunos = []
 
     linhas_alunos = ""
     for u in alunos:
         idx = str(u['id'])
-        nome_val = str(u['nome']).replace("'", "\\'")
-        email_val = str(u['email']).replace("'", "\\'")
+        nome_val = str(u['nome']).replace("'", "\'")
+        email_val = str(u['email']).replace("'", "\'")
         tel_val = str(u['telemovel'] or '')
         tipo_perfil = str(u['tipo'])
-        
+
         if tipo_perfil != 'admin':
-            btn_editar = '<button type="button" onclick="abrirModalEditarAluno(' + idx + ", '" + nome_val + "', '" + email_val + "', '" + tel_val + "')" + '" style="background: none; border: none; cursor: pointer; font-size: 16px;" title="Editar">✏️</button>'
-            btn_apagar = '<a href="/admin/alunos/apagar/' + idx + '" onclick="return confirm(\'Remover o acesso deste aluno?\')" style="color: #c62828; text-decoration: none; font-size: 16px;" title="Apagar Acesso">🗑️</a>'
+            btn_editar = f'<button type="button" onclick="abrirModalEditarAluno({idx}, '{nome_val}', '{email_val}', '{tel_val}')" style="background: none; border: none; cursor: pointer; font-size: 16px;" title="Editar">✏️</button>'
+            btn_apagar = f'<a href="/admin/alunos/apagar/{idx}" onclick="return confirm('Remover o acesso deste aluno?')" style="color: #c62828; text-decoration: none; font-size: 16px;" title="Apagar Acesso">🗑️</a>'
         else:
             btn_editar = ''
             btn_apagar = '<i>Protegido</i>'
@@ -568,25 +613,25 @@ def gerir_alunos():
         bg_cor = '#e8f5e9' if tipo_perfil == 'admin' else '#fff3e0'
         txt_cor = '#2e7d32' if tipo_perfil == 'admin' else '#b85d19'
         tipo_upper = tipo_perfil.upper()
-        
-        tag_perfil = '<span style="background: ' + bg_cor + '; color: ' + txt_cor + '; padding: 4px 8px; border-radius: 6px; font-weight: bold; font-size: 12px;">' + tipo_upper + '</span>'
+
+        tag_perfil = f'<span style="background: {bg_cor}; color: {txt_cor}; padding: 4px 8px; border-radius: 6px; font-weight: bold; font-size: 12px;">{tipo_upper}</span>'
         tel_display = tel_val if tel_val else '<span style="color: #999; font-style: italic;">Não definido</span>'
 
-        linhas_alunos = linhas_alunos + (
-            "<tr>"
-            "<td data-label=\"Nome\">" + str(u['nome']) + "</td>"
-            "<td data-label=\"Email\">" + str(u['email']) + "</td>"
-            "<td data-label=\"Telemóvel\">" + tel_display + "</td>"
-            "<td data-label=\"Perfil\">" + tag_perfil + "</td>"
-            "<td data-label=\"Ações\">"
-            "<div style=\"display: flex; align-items: center; gap: 12px; justify-content: flex-end;\">" +
-            btn_editar + btn_apagar +
-            "</div>"
-            "</td>"
-            "</tr>"
+        linhas_alunos += (
+            f"<tr>"
+            f"<td data-label='Nome'>{u['nome']}</td>"
+            f"<td data-label='Email'>{u['email']}</td>"
+            f"<td data-label='Telemóvel'>{tel_display}</td>"
+            f"<td data-label='Perfil'>{tag_perfil}</td>"
+            f"<td data-label='Ações'>"
+            f"<div style='display: flex; align-items: center; gap: 12px; justify-content: flex-end;'>"
+            f"{btn_editar}{btn_apagar}"
+            f"</div>"
+            f"</td>"
+            f"</tr>"
         )
 
-    msg_html = '<div style="background: #e8f5e9; color: #2e7d32; padding: 15px; border-radius: 8px; margin-bottom: 20px; font-size: 14px; border: 1px solid #c8e6c9;">' + str(mensagem) + '</div>' if mensagem else ''
+    msg_html = f'<div style="background: #e8f5e9; color: #2e7d32; padding: 15px; border-radius: 8px; margin-bottom: 20px; font-size: 14px; border: 1px solid #c8e6c9;">{mensagem}</div>' if mensagem else ''
 
     return render_template_string("""
     <!DOCTYPE html>
@@ -627,7 +672,7 @@ def gerir_alunos():
     <body>
         <div class="container">
             <a href="/" class="back-link">← Voltar ao Painel Principal</a>
-            
+
             <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; flex-wrap: wrap; gap: 10px;">
                 <h1>Gestão de Alunos e Acessos</h1>
                 <div>
@@ -725,12 +770,10 @@ def gerir_alunos():
     </html>
     """, msg_html=msg_html, linhas_alunos=linhas_alunos)
 
+
 @app.route("/admin/alunos/editar/<int:id_idx>", methods=["POST"])
-@auth.login_required
+@admin_obrigatorio
 def editar_aluno(id_idx):
-    if session.get('user_type') != 'admin':
-        return "Acesso não autorizado.", 403
-        
     try:
         with engine.begin() as conn:
             conn.execute(text("""
@@ -745,48 +788,47 @@ def editar_aluno(id_idx):
             })
     except Exception as e:
         print(f"Erro ao editar aluno: {e}")
-        
+
     return redirect(url_for('gerir_alunos'))
 
+
 @app.route("/admin/alunos/apagar/<int:id_idx>")
-@auth.login_required
+@admin_obrigatorio
 def apagar_aluno(id_idx):
-    if session.get('user_type') != 'admin':
-        return "Acesso não autorizado.", 403
-        
     try:
         with engine.begin() as conn:
             conn.execute(text("DELETE FROM utilizadores WHERE id = :id AND tipo != 'admin'"), {"id": id_idx})
     except Exception as e:
         print(f"Erro ao apagar aluno: {e}")
-        
+
     return redirect(url_for('gerir_alunos'))
+
 
 # --- PAINEL PRINCIPAL ---
 
 @app.route("/")
-@auth.login_required
+@login_obrigatorio
 def index():
     user_name = session.get('user_name', 'Cátia Cardoso')
     user_type = session.get('user_type', 'aluno')
     user_email = session.get('user_email', 'admin')
-    
+
     hoje = datetime.date.today()
     limite = hoje + datetime.timedelta(days=3)
-    
+
     df_orc = carregar_dados(EXCEL_ORCAMENTOS, ['ID', 'Nome', 'Cliente', 'DataEntrega', 'Estado', 'Total'])
     df_enc = carregar_dados(EXCEL_ENCOMENDAS, ['ID', 'Cliente', 'DataEntrega', 'Estado', 'Valor', 'Nome'])
-    
+
     alertas_urgentes = []
-    
+
     for _, r in df_orc.iterrows():
         d_str = str(r.get('DataEntrega', ''))
-        if d_str and d_str != 'nan' and d_str != 'None':
+        if d_str and d_str not in ('nan', 'None'):
             try:
                 data_entrega = datetime.datetime.strptime(d_str[:10], '%Y-%m-%d').date()
                 if hoje <= data_entrega <= limite:
                     dias_diff = (data_entrega - hoje).days
-                    tempo_txt = "Hoje!" if dias_diff == 0 else ("Amanhã!" if dias_diff == 1 else "Daqui a " + str(dias_diff) + " dias")
+                    tempo_txt = "Hoje!" if dias_diff == 0 else ("Amanhã!" if dias_diff == 1 else f"Daqui a {dias_diff} dias")
                     alertas_urgentes.append({
                         'data': data_entrega.strftime('%d/%m/%Y'),
                         'tempo': tempo_txt,
@@ -799,12 +841,12 @@ def index():
 
     for _, r in df_enc.iterrows():
         d_str = str(r.get('DataEntrega', ''))
-        if d_str and d_str != 'nan' and d_str != 'None':
+        if d_str and d_str not in ('nan', 'None'):
             try:
                 data_entrega = datetime.datetime.strptime(d_str[:10], '%Y-%m-%d').date()
                 if hoje <= data_entrega <= limite:
                     dias_diff = (data_entrega - hoje).days
-                    tempo_txt = "Hoje!" if dias_diff == 0 else ("Amanhã!" if dias_diff == 1 else "Daqui a " + str(dias_diff) + " dias")
+                    tempo_txt = "Hoje!" if dias_diff == 0 else ("Amanhã!" if dias_diff == 1 else f"Daqui a {dias_diff} dias")
                     alertas_urgentes.append({
                         'data': data_entrega.strftime('%d/%m/%Y'),
                         'tempo': tempo_txt,
@@ -819,34 +861,42 @@ def index():
     if alertas_urgentes:
         itens_alerta_html = ""
         for alt in alertas_urgentes:
-            itens_alerta_html = itens_alerta_html + (
+            itens_alerta_html += (
                 '<div style="background: #fff; border-left: 4px solid #D99B6A; padding: 12px 16px; border-radius: 8px; margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center; box-shadow: 0 2px 4px rgba(74,59,50,0.02); flex-wrap: wrap; gap: 8px;">'
                 '<div>'
-                '<span style="background: #F5EBE0; color: #4A3B32; padding: 3px 8px; border-radius: 6px; font-size: 11px; font-weight: bold; margin-right: 8px;">' + alt['tempo'] + '</span>'
-                '<strong>' + alt['nome'] + '</strong> para <em>' + alt['cliente'] + '</em>'
+                f'<span style="background: #F5EBE0; color: #4A3B32; padding: 3px 8px; border-radius: 6px; font-size: 11px; font-weight: bold; margin-right: 8px;">{alt["tempo"]}</span>'
+                f'<strong>{alt["nome"]}</strong> para <em>{alt["cliente"]}</em>'
                 '</div>'
                 '<div style="font-size: 13px; color: #8C7A6B; font-weight: 600;">'
-                '📅 ' + alt['data'] + ' (' + alt['tipo'] + ')'
+                f'📅 {alt["data"]} ({alt["tipo"]})'
                 '</div>'
                 '</div>'
             )
-        
+
         html_alertas = (
             '<div style="background: #FFFDF9; border: 1.5px solid #EEDCCE; border-radius: 16px; padding: 22px; margin-bottom: 20px; box-shadow: 0 4px 12px rgba(74,59,50,0.03);">'
             '<h3 style="margin: 0 0 12px 0; color: #4A3B32; font-size: 17px; display: flex; align-items: center; gap: 8px;">'
             '🔔 Alertas de Encomendas Próximas (Próximos 3 dias)'
-            '</h3>' +
-            itens_alerta_html +
+            '</h3>'
+            f'{itens_alerta_html}'
             '</div>'
         )
 
     stock_critico = 0
     try:
-        table_ing = "ingredientes_" + "".join(c if c.isalnum() else "_" for c in user_email)
+        safe_suffix = "".join(c if c.isalnum() else "_" for c in user_email)
+        table_ing = f"ingredientes_{safe_suffix}"
         with engine.connect() as conn:
-            row = conn.execute(text("SELECT COUNT(*) FROM " + table_ing + " WHERE stock <= 0 OR stock_unidades <= 0")).scalar()
-            if row:
-                stock_critico = row
+            existe = conn.execute(
+                text("SELECT to_regclass(:tname)"),
+                {"tname": table_ing}
+            ).scalar()
+            if existe:
+                row = conn.execute(
+                    text(f'SELECT COUNT(*) FROM "{table_ing}" WHERE stock <= 0 OR stock_unidades <= 0')
+                ).scalar()
+                if row:
+                    stock_critico = row
     except Exception:
         pass
 
@@ -855,19 +905,19 @@ def index():
     icone_stock = '⚠️' if stock_critico > 0 else '✅'
     titulo_stock = 'Atenção ao Stock!' if stock_critico > 0 else 'Stock Atualizado!'
     cor_txt_stock = '#c62828' if stock_critico > 0 else '#2e7d32'
-    desc_stock = ('Tens ' + str(stock_critico) + ' ingrediente(s) esgotado(s) ou com stock crítico.') if stock_critico > 0 else 'Todos os teus ingredientes têm stock suficiente.'
+    desc_stock = f'Tens {stock_critico} ingrediente(s) esgotado(s) ou com stock crítico.' if stock_critico > 0 else 'Todos os teus ingredientes têm stock suficiente.'
     btn_compras_html = '<a href="/compras" style="background: #c62828; color: #fff; text-decoration: none; padding: 8px 14px; border-radius: 8px; font-size: 12px; font-weight: bold;">Ver Lista de Compras</a>' if stock_critico > 0 else ''
 
     alerta_stock_html = (
-        '<div style="background: ' + bg_stock + '; border: 1px solid ' + borda_stock + '; border-radius: 12px; padding: 16px 20px; display: flex; justify-content: space-between; align-items: center; margin-bottom: 25px; flex-wrap: wrap; gap: 12px;">'
+        f'<div style="background: {bg_stock}; border: 1px solid {borda_stock}; border-radius: 12px; padding: 16px 20px; display: flex; justify-content: space-between; align-items: center; margin-bottom: 25px; flex-wrap: wrap; gap: 12px;">'
         '<div style="display: flex; align-items: center; gap: 12px;">'
-        '<span style="font-size: 22px;">' + icone_stock + '</span>'
+        f'<span style="font-size: 22px;">{icone_stock}</span>'
         '<div>'
-        '<strong style="color: ' + cor_txt_stock + '; font-size: 14px;">' + titulo_stock + '</strong>'
-        '<div style="font-size: 13px; color: #555;">' + desc_stock + '</div>'
+        f'<strong style="color: {cor_txt_stock}; font-size: 14px;">{titulo_stock}</strong>'
+        f'<div style="font-size: 13px; color: #555;">{desc_stock}</div>'
         '</div>'
-        '</div>' +
-        btn_compras_html +
+        '</div>'
+        f'{btn_compras_html}'
         '</div>'
     )
 
@@ -1057,7 +1107,7 @@ def index():
             </div>
 
             <h1>CáDoces - <span>Gestão de Cake Design</span></h1>
-            
+
             {{ alerta_stock_html | safe }}
             {{ html_alertas | safe }}
 
@@ -1157,6 +1207,7 @@ def index():
     </body>
     </html>
     """, user_name=user_name, user_type=user_type, html_alertas=html_alertas, alerta_stock_html=alerta_stock_html)
+
 
 if __name__ == "__main__":
     port = int(os.environ.get('PORT', 5000))
