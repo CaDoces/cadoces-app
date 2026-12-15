@@ -15,7 +15,7 @@ from sqlalchemy import text
 from routes_receitas import receitas_bp
 from routes_ingredientes import ingredientes_bp
 from routes_clientes import clientes_bp
-from routes_encomendas import encomendas_bp, EXCEL_ORCAMENTOS, EXCEL_ENCOMENDAS, carregar_dados
+from routes_encomendas import encomendas_bp, carregar_dados
 from routes_compras import compras_bp
 from routes_despesas import despesas_bp
 from routes_maodeobra import maodeobra_bp
@@ -919,12 +919,12 @@ def index():
     alertas_urgentes = []
 
     try:
-        df_orc = carregar_dados(EXCEL_ORCAMENTOS, ['ID', 'Nome', 'Cliente', 'DataEntrega', 'Estado', 'Total'])
+        df_orc = carregar_dados('orcamentos', ['ID', 'Nome', 'Cliente', 'DataEntrega', 'Estado', 'Total'])
     except Exception:
         df_orc = pd.DataFrame(columns=['ID', 'Nome', 'Cliente', 'DataEntrega', 'Estado', 'Total'])
 
     try:
-        df_enc = carregar_dados(EXCEL_ENCOMENDAS, ['ID', 'Cliente', 'DataEntrega', 'Estado', 'Valor', 'Nome'])
+        df_enc = carregar_dados('encomendas', ['ID', 'Cliente', 'DataEntrega', 'Estado', 'Valor', 'Nome'])
     except Exception:
         df_enc = pd.DataFrame(columns=['ID', 'Cliente', 'DataEntrega', 'Estado', 'Valor', 'Nome'])
 
