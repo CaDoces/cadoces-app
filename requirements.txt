@@ -6,3 +6,4 @@ flask-httpauth
 reportlab
 gunicorn
 openpyxl
+requests>=2.31.0
