@@ -168,45 +168,6 @@ def login():
 
         utilizador = obter_utilizador_por_email(email)
 
-        if not utilizador and email == "cadoces023@gmail.com":
-            try:
-                senha_hash = generate_password_hash("1234")
-                with engine.begin() as conn:
-                    conn.execute(text("""
-                        CREATE TABLE IF NOT EXISTS utilizadores (
-                            id SERIAL PRIMARY KEY,
-                            nome VARCHAR(150) NOT NULL,
-                            email VARCHAR(150) UNIQUE NOT NULL,
-                            password VARCHAR(255) NOT NULL,
-                            password_hash VARCHAR(255),
-                            tipo VARCHAR(50) NOT NULL DEFAULT 'aluno',
-                            perfil VARCHAR(50) DEFAULT 'aluno',
-                            telemovel VARCHAR(50),
-                            telefone VARCHAR(50),
-                            user_key TEXT DEFAULT 'cadoces023@gmail.com',
-                            created_at TIMESTAMPTZ DEFAULT NOW(),
-                            updated_at TIMESTAMPTZ DEFAULT NOW()
-                        );
-                        INSERT INTO utilizadores (nome, email, password, password_hash, tipo, perfil, telemovel, telefone, user_key)
-                        VALUES (:nome, :email, :password, :password_hash, :tipo, :perfil, :telemovel, :telefone, :user_key)
-                        ON CONFLICT (email) DO UPDATE SET
-                            password = EXCLUDED.password,
-                            password_hash = EXCLUDED.password_hash;
-                    """), {
-                        "nome": "Cátia Cardoso",
-                        "email": "cadoces023@gmail.com",
-                        "password": senha_hash,
-                        "password_hash": senha_hash,
-                        "tipo": "admin",
-                        "perfil": "admin",
-                        "telemovel": "351910313162",
-                        "telefone": "351910313162",
-                        "user_key": "cadoces023@gmail.com",
-                    })
-                utilizador = obter_utilizador_por_email(email)
-            except Exception as e:
-                print(f"Erro ao criar admin de emergência: {e}")
-
         if utilizador:
             stored_pass = _extrair_password(utilizador)
             login_valido = False
@@ -219,10 +180,6 @@ def login():
                     pass
                 if not login_valido and stored_pass == password:
                     login_valido = True
-
-            if not login_valido and email == "cadoces023@gmail.com" and password == "1234":
-                atualizar_password_bd(email, generate_password_hash("1234"))
-                login_valido = True
 
             if login_valido:
                 session['user_email'] = utilizador['email']
