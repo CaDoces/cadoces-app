@@ -14,10 +14,10 @@ def _utilizador_atual():
 
 
 def _chave_utilizador():
-    email = _utilizador_atual()
-    if email == 'cadoces023@gmail.com':
-        return 'admin'
-    return email.replace('@', '_at_').replace('.', '_')
+    uk = (session.get('user_key') or '').strip()
+    if uk:
+        return uk
+    return _utilizador_atual()
 
 
 def _sb_config():
@@ -85,21 +85,51 @@ def carregar_receitas(user_email):
             params={'user_email': f'eq.{email_norm}', 'select': '*'},
             timeout=10,
         )
-        if resp.status_code == 200:
-            dados = resp.json() or []
-            if not dados and chave_usr:
-                resp2 = requests.get(
-                    f"{url}/rest/v1/{TABELA_RECEITAS}",
-                    headers=_sb_headers(key),
-                    params={'user_key': f'eq.{chave_usr}', 'select': '*'},
-                    timeout=10,
-                )
-                if resp2.status_code == 200:
-                    dados = resp2.json() or []
-            return [_normalizar_receita(r) for r in dados]
+        dados = resp.json() if resp.status_code == 200 else []
+        if not dados and chave_usr:
+            resp2 = requests.get(
+                f"{url}/rest/v1/{TABELA_RECEITAS}",
+                headers=_sb_headers(key),
+                params={'user_key': f'eq.{chave_usr}', 'select': '*'},
+                timeout=10,
+            )
+            if resp2.status_code == 200:
+                dados = resp2.json() or []
+        return [_normalizar_receita(r) for r in (dados or [])]
     except Exception as e:
         print(f"[Supabase receitas SELECT erro]: {e}")
     return []
+
+
+def _obter_receita_por_id(rec_id, user_email):
+    url, key = _sb_config()
+    if not url or not user_email:
+        return None
+
+    email_norm = user_email.strip().lower()
+    chave_usr = _chave_utilizador()
+    try:
+        resp = requests.get(
+            f"{url}/rest/v1/{TABELA_RECEITAS}",
+            headers=_sb_headers(key),
+            params={'id': f'eq.{rec_id}', 'user_email': f'eq.{email_norm}', 'select': '*'},
+            timeout=10,
+        )
+        dados = resp.json() if resp.status_code == 200 else []
+        if not dados and chave_usr:
+            resp2 = requests.get(
+                f"{url}/rest/v1/{TABELA_RECEITAS}",
+                headers=_sb_headers(key),
+                params={'id': f'eq.{rec_id}', 'user_key': f'eq.{chave_usr}', 'select': '*'},
+                timeout=10,
+            )
+            if resp2.status_code == 200:
+                dados = resp2.json() or []
+        if dados:
+            return _normalizar_receita(dados[0])
+    except Exception as e:
+        print(f"[Supabase receitas GET id erro]: {e}")
+    return None
 
 
 def carregar_ingredientes_detalhes(user_email):
@@ -109,28 +139,64 @@ def carregar_ingredientes_detalhes(user_email):
         return ingredientes_dict
 
     email_norm = user_email.strip().lower()
-    for tabela in (TABELA_INGREDIENTES, 'ingredientes'):
+    chave_usr = _chave_utilizador()
+
+    for tabela in ('ingredientes', TABELA_INGREDIENTES):
         try:
-            resp = requests.get(
-                f"{url}/rest/v1/{tabela}",
-                headers=_sb_headers(key),
-                params={'user_email': f'eq.{email_norm}', 'select': '*'},
-                timeout=10,
-            )
-            if resp.status_code == 200:
-                dados = resp.json() or []
-                for row in dados:
-                    nome = row.get('nome') or row.get('Nome')
-                    if nome:
-                        quantidade = parse_float_seguro(row.get('quantidade', row.get('Quantidade', 1.0)), 1.0)
-                        valor = parse_float_seguro(row.get('valor', row.get('Valor', row.get('Preco', 0.0))), 0.0)
-                        custo_unitario = (valor / quantidade) if quantidade > 0 else 0.0
-                        ingredientes_dict[str(nome)] = {"custo_unitario": custo_unitario}
-                if ingredientes_dict:
-                    break
+            dados = []
+            if chave_usr:
+                resp = requests.get(
+                    f"{url}/rest/v1/{tabela}",
+                    headers=_sb_headers(key),
+                    params={'user_key': f'eq.{chave_usr}', 'select': '*'},
+                    timeout=10,
+                )
+                if resp.status_code == 200:
+                    dados = resp.json() or []
+
+            if not dados:
+                resp2 = requests.get(
+                    f"{url}/rest/v1/{tabela}",
+                    headers=_sb_headers(key),
+                    params={'user_email': f'eq.{email_norm}', 'select': '*'},
+                    timeout=10,
+                )
+                if resp2.status_code == 200:
+                    dados = resp2.json() or []
+
+            # Último recurso: se a tabela não tiver user_key/user_email preenchido
+            if not dados:
+                resp3 = requests.get(
+                    f"{url}/rest/v1/{tabela}",
+                    headers=_sb_headers(key),
+                    params={'select': '*', 'limit': 1000},
+                    timeout=10,
+                )
+                if resp3.status_code == 200:
+                    todas = resp3.json() or []
+                    if todas and ('user_key' not in todas[0] and 'user_email' not in todas[0]):
+                        dados = todas
+
+            for row in (dados or []):
+                nome = row.get('nome') or row.get('Nome')
+                if not nome:
+                    continue
+                preco_unit = parse_float_seguro(row.get('preco_unitario'), -1.0)
+                if preco_unit < 0:
+                    quantidade = parse_float_seguro(row.get('quantidade', row.get('Quantidade', 1.0)), 1.0)
+                    valor = parse_float_seguro(
+                        row.get('preco_compra', row.get('valor', row.get('Valor', row.get('Preco', 0.0)))),
+                        0.0,
+                    )
+                    preco_unit = (valor / quantidade) if quantidade > 0 else 0.0
+                ingredientes_dict[str(nome).strip()] = {"custo_unitario": preco_unit}
+
+            if ingredientes_dict:
+                break
         except Exception as e:
             print(f"[Supabase ingredientes SELECT erro em {tabela}]: {e}")
-    return ingredientes_dict
+
+    return dict(sorted(ingredientes_dict.items(), key=lambda x: x[0].lower()))
 
 
 HTML_TEMPLATE = """
@@ -164,7 +230,7 @@ HTML_TEMPLATE = """
         .action-btn { background: none; border: none; cursor: pointer; font-size: 16px; color: #8C7A6B; padding: 0; text-decoration: none; transition: color 0.2s; }
         .action-btn:hover { color: #4A3B32; }
         .action-btn.delete:hover { color: #C0392B; }
-        
+
         .modal { display: none; position: fixed; z-index: 1000; left: 0; top: 0; width: 100%; height: 100%; background-color: rgba(74,59,50,0.4); overflow-y: auto; padding: 40px 0; }
         .modal-content { background-color: #FFFFFF; margin: auto; padding: 30px; border: 1px solid #EEDCCE; width: 650px; max-width: 90%; border-radius: 14px; box-shadow: 0 8px 24px rgba(74,59,50,0.1); position: relative; box-sizing: border-box; }
         .close-btn { position: absolute; right: 20px; top: 20px; font-size: 20px; cursor: pointer; color: #8C7A6B; font-weight: bold; background: #F5EBE0; width: 32px; height: 32px; border-radius: 50%; display: flex; align-items: center; justify-content: center; border: 1px solid #EEDCCE; }
@@ -210,24 +276,13 @@ HTML_TEMPLATE = """
             const row = document.createElement('div');
             row.className = "ingrediente-row";
             row.style.cssText = "background: #FAF8F5; border: 1px solid #EEDCCE; border-radius: 10px; padding: 12px; margin-bottom: 12px;";
-            
+
             let optionsHtml = '<option value="" disabled ' + (!ingredienteVal ? 'selected' : '') + '>Selecionar ingrediente...</option>';
             for (const [ing, info] of Object.entries(dadosIngredientes)) {
                 let selected = (ing === ingredienteVal) ? 'selected' : '';
-                optionsHtml += `<option value="${ing}" ${selected}>${ing}</option>`;
+                const ingEsc = String(ing).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
+                optionsHtml += `<option value="${ingEsc}" ${selected}>${ingEsc}</option>`;
             }
-
-            const unidadesOpcoes = [
-                "Gramas (g)", "Quilogramas (kg)", "Mililitros (ml)", 
-                "Litros (l)", "Unidades (un)", "Colheres de Sopa", 
-                "Colheres de Chá", "Chávenas", "Pitada"
-            ];
-
-            let unidadeOptionsHtml = '<option value="" disabled ' + (!unidadeVal ? 'selected' : '') + '>Selecionar unidade...</option>';
-            unidadesOpcoes.forEach(u => {
-                let sel = (u === unidadeVal) ? 'selected' : '';
-                unidadeOptionsHtml += `<option value="${u}" ${sel}>${u}</option>`;
-            });
 
             row.innerHTML = `
                 <div style="margin-bottom: 8px;">
@@ -237,9 +292,7 @@ HTML_TEMPLATE = """
                 </div>
                 <div style="display: flex; gap: 10px; align-items: center;">
                     <input type="number" step="any" name="quantidade[]" class="form-control" placeholder="0" value="${qtdVal}" oninput="recalcularCustoTotal()" style="flex: 1;">
-                    <select name="unidade[]" class="form-control" style="flex: 1.2;">
-                        ${unidadeOptionsHtml}
-                    </select>
+                    <input type="text" name="unidade[]" list="unidadesSugeridas" class="form-control" placeholder="Ex: g, kg, ml, un..." value="${unidadeVal}" style="flex: 1.2;">
                     <button type="button" onclick="this.closest('.ingrediente-row').remove(); recalcularCustoTotal();" style="background: none; border: none; color: #C0392B; font-size: 18px; cursor: pointer;" title="Remover">🗑️</button>
                 </div>
             `;
@@ -249,6 +302,18 @@ HTML_TEMPLATE = """
     </script>
 </head>
 <body>
+<datalist id="unidadesSugeridas">
+    <option value="g">
+    <option value="kg">
+    <option value="ml">
+    <option value="l">
+    <option value="un">
+    <option value="colher de sopa">
+    <option value="colher de chá">
+    <option value="chávena">
+    <option value="pitada">
+</datalist>
+
 <div class="container">
     <div class="header-bar">
         <div class="header-left">
@@ -288,7 +353,7 @@ HTML_TEMPLATE = """
     <div class="modal-content">
         <span class="close-btn" onclick="fecharModalReceita()">&times;</span>
         <h2 style="margin-top:0; color:#2C1E1A; font-size:20px;">Receitas</h2>
-        
+
         <form action="{{ url_for('receitas_bp.adicionar_receita') }}" method="POST">
             <div class="form-group">
                 <label>Nome da Receita *</label>
@@ -317,7 +382,7 @@ HTML_TEMPLATE = """
                 <label>Notas Adicionais (opcional)</label>
                 <textarea name="notas" class="form-control" rows="2" placeholder="Dicas, variações, observações..."></textarea>
             </div>
-            
+
             <div class="form-group">
                 <label>Tempo de Produção (minutos)</label>
                 <input type="number" name="tempo" class="form-control" placeholder="0" value="0">
@@ -386,24 +451,13 @@ EDITAR_TEMPLATE = """
             const row = document.createElement('div');
             row.className = "ingrediente-row";
             row.style.cssText = "background: #FAF8F5; border: 1px solid #EEDCCE; border-radius: 10px; padding: 12px; margin-bottom: 12px;";
-            
+
             let optionsHtml = '<option value="" disabled ' + (!ingredienteVal ? 'selected' : '') + '>Selecionar ingrediente...</option>';
             for (const [ing, info] of Object.entries(dadosIngredientes)) {
                 let selected = (ing === ingredienteVal) ? 'selected' : '';
-                optionsHtml += `<option value="${ing}" ${selected}>${ing}</option>`;
+                const ingEsc = String(ing).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
+                optionsHtml += `<option value="${ingEsc}" ${selected}>${ingEsc}</option>`;
             }
-
-            const unidadesOpcoes = [
-                "Gramas (g)", "Quilogramas (kg)", "Mililitros (ml)", 
-                "Litros (l)", "Unidades (un)", "Colheres de Sopa", 
-                "Colheres de Chá", "Chávenas", "Pitada"
-            ];
-
-            let unidadeOptionsHtml = '<option value="" disabled ' + (!unidadeVal ? 'selected' : '') + '>Selecionar unidade...</option>';
-            unidadesOpcoes.forEach(u => {
-                let sel = (u === unidadeVal) ? 'selected' : '';
-                unidadeOptionsHtml += `<option value="${u}" ${sel}>${u}</option>`;
-            });
 
             row.innerHTML = `
                 <div style="margin-bottom: 8px;">
@@ -413,9 +467,7 @@ EDITAR_TEMPLATE = """
                 </div>
                 <div style="display: flex; gap: 10px; align-items: center;">
                     <input type="number" step="any" name="quantidade[]" class="form-control" placeholder="0" value="${qtdVal}" style="flex: 1;">
-                    <select name="unidade[]" class="form-control" style="flex: 1.2;">
-                        ${unidadeOptionsHtml}
-                    </select>
+                    <input type="text" name="unidade[]" list="unidadesSugeridas" class="form-control" placeholder="Ex: g, kg, ml, un..." value="${unidadeVal}" style="flex: 1.2;">
                     <button type="button" onclick="this.closest('.ingrediente-row').remove()" style="background: none; border: none; color: #C0392B; font-size: 18px; cursor: pointer;" title="Remover">🗑️</button>
                 </div>
             `;
@@ -424,6 +476,18 @@ EDITAR_TEMPLATE = """
     </script>
 </head>
 <body>
+<datalist id="unidadesSugeridas">
+    <option value="g">
+    <option value="kg">
+    <option value="ml">
+    <option value="l">
+    <option value="un">
+    <option value="colher de sopa">
+    <option value="colher de chá">
+    <option value="chávena">
+    <option value="pitada">
+</datalist>
+
 <div class="container">
     <div class="header-bar">
         <div style="display: flex; align-items: center; gap: 15px;">
@@ -461,7 +525,7 @@ EDITAR_TEMPLATE = """
                 <label>Notas Adicionais</label>
                 <textarea name="notas" class="form-control" rows="2">{{ receita.notas or '' }}</textarea>
             </div>
-            
+
             <div class="form-group">
                 <label>Tempo de Produção (minutos)</label>
                 <input type="number" name="tempo" class="form-control" value="{{ receita.tempo or 0 }}">
@@ -627,26 +691,7 @@ def editar_receita(id):
     if not user_email:
         return redirect('/')
 
-    url, key = _sb_config()
-    if not url:
-        return redirect(url_for('receitas_bp.listar_receitas'))
-
-    email_norm = user_email.strip().lower()
-    receita = None
-    try:
-        resp = requests.get(
-            f"{url}/rest/v1/{TABELA_RECEITAS}",
-            headers=_sb_headers(key),
-            params={'id': f'eq.{id}', 'user_email': f'eq.{email_norm}', 'select': '*'},
-            timeout=10,
-        )
-        if resp.status_code == 200:
-            dados = resp.json() or []
-            if dados:
-                receita = _normalizar_receita(dados[0])
-    except Exception as e:
-        print(f"[Supabase receitas GET id erro]: {e}")
-
+    receita = _obter_receita_por_id(id, user_email)
     if not receita:
         return redirect(url_for('receitas_bp.listar_receitas'))
 
@@ -688,6 +733,7 @@ def atualizar_receita(id):
         return redirect(url_for('receitas_bp.listar_receitas'))
 
     email_norm = user_email.strip().lower()
+    chave_usr = _chave_utilizador()
     nome = request.form.get("nome", "").strip()
     categoria = request.form.get("categoria", "Geral").strip()
     descricao = request.form.get("descricao", "").strip()
@@ -735,6 +781,14 @@ def atualizar_receita(id):
             json=updates,
             timeout=10,
         )
+        if resp.status_code not in (200, 204) and chave_usr:
+            resp = requests.patch(
+                f"{url}/rest/v1/{TABELA_RECEITAS}",
+                headers=_sb_headers(key, prefer='return=minimal'),
+                params={'id': f'eq.{id}', 'user_key': f'eq.{chave_usr}'},
+                json=updates,
+                timeout=10,
+            )
         if resp.status_code not in (200, 204):
             print(f"[Supabase receitas PATCH erro] ({resp.status_code}): {resp.text}")
     except Exception as e:
@@ -754,6 +808,7 @@ def apagar_receita(id):
         return redirect(url_for('receitas_bp.listar_receitas'))
 
     email_norm = user_email.strip().lower()
+    chave_usr = _chave_utilizador()
     try:
         resp = requests.delete(
             f"{url}/rest/v1/{TABELA_RECEITAS}",
@@ -761,6 +816,13 @@ def apagar_receita(id):
             params={'id': f'eq.{id}', 'user_email': f'eq.{email_norm}'},
             timeout=10,
         )
+        if resp.status_code not in (200, 204) and chave_usr:
+            resp = requests.delete(
+                f"{url}/rest/v1/{TABELA_RECEITAS}",
+                headers=_sb_headers(key),
+                params={'id': f'eq.{id}', 'user_key': f'eq.{chave_usr}'},
+                timeout=10,
+            )
         if resp.status_code not in (200, 204):
             print(f"[Supabase receitas DELETE erro] ({resp.status_code}): {resp.text}")
     except Exception as e:
